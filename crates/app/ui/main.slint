@@ -1,11 +1,11 @@
 import { WindowButton } from "components/window_button.slint";
 import { Sidebar } from "pages/sidebar.slint";
 import { VideoList } from "pages/video_list.slint";
-import { UploadQueue } from "pages/upload_queue.slint";
+import { UploadsPage } from "pages/upload_queue.slint";
 import { DetailsEditor } from "pages/details.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { Theme } from "theme.slint";
-import { Button, MonoLabel } from "components/kit.slint";
+import { MonoLabel, NavTab } from "components/kit.slint";
 import { BulkEditDialog } from "components/bulk_edit_dialog.slint";
 import { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo } from "types.slint";
 
@@ -36,7 +36,12 @@ export component MainWindow inherits Window {
     in property <string> total-text;
     in property <bool> busy;
     in property <[JobItem]> jobs;
-    in property <string> queue-summary;
+    in property <int> count-active;
+    in property <int> count-done;
+    in property <int> count-failed;
+    in property <int> count-blocked;
+    in property <string> upload-target-text;
+    in property <[string]> default-folder-names;
     in property <bool> queue-paused;
     in property <string> queue-pause-reason;
     in property <VideoDetails> details;
@@ -47,17 +52,21 @@ export component MainWindow inherits Window {
     in property <[string]> folder-names;
     in property <[string]> job-folder-names;
     in property <[string]> playlist-names;
-    in-out property <bool> show-settings;
+    in-out property <int> screen: 0;
     in property <SettingsData> settings;
     in property <ConnectionInfo> connection;
     in property <string> active-mode;
     in property <string> launch-preview;
     in property <bool> file-hover;
     in property <data-transfer> drag-data;
-    out property <int> upload-visibility <=> queue.visibility;
-    out property <bool> upload-delete <=> queue.delete-local;
-    out property <bool> upload-title-from-filename <=> queue.title-from-filename;
-    out property <bool> upload-made-for-kids <=> queue.made-for-kids;
+    in-out property <int> upload-visibility;
+    in-out property <bool> upload-delete;
+    in-out property <bool> upload-title-from-filename;
+    in-out property <bool> upload-made-for-kids;
+    callback job-filter-changed(int);
+    callback edit-video-opened(string);
+    callback open-video <=> list.open-video;
+    callback delete-one <=> list.delete-one;
     callback drag-video <=> list.drag-video;
     callback drop-on-folder <=> sidebar.drop-on-folder;
     callback drag-folder <=> sidebar.drag-folder;
@@ -94,15 +103,15 @@ export component MainWindow inherits Window {
     callback query-changed <=> list.query-changed;
     callback page-requested <=> list.page-requested;
     callback refresh <=> list.refresh;
-    callback pick-files <=> queue.pick-files;
-    callback pick-folder <=> queue.pick-folder;
-    callback retry-job <=> queue.retry;
-    callback cancel-job <=> queue.cancel;
-    callback save-job <=> queue.save-job;
-    callback clear-finished <=> queue.clear-finished;
-    callback unblock <=> queue.unblock;
-    callback pause-queue <=> queue.pause-queue;
-    callback resume-queue <=> queue.resume-queue;
+    callback pick-files(int, bool);
+    callback pick-folder(int, bool);
+    callback retry-job(int);
+    callback cancel-job(int);
+    callback save-job(int, string, string, int, int);
+    callback clear-finished();
+    callback unblock();
+    callback pause-queue();
+    callback resume-queue();
     callback save-details <=> editor.save;
     callback remove-from-folder <=> editor.remove-from-folder;
     callback change-thumbnail <=> editor.change-thumbnail;
@@ -119,6 +128,7 @@ export component MainWindow inherits Window {
                 }
                 double-clicked => { root.win-btn("max"); }
             }
+            Rectangle { y: parent.height - Theme.border; height: Theme.border; background: Theme.ink; }
             HorizontalLayout {
                 padding-left: 14px;
                 padding-right: 0;
@@ -135,6 +145,16 @@ export component MainWindow inherits Window {
                     color: Theme.ink;
                     vertical-alignment: center;
                 }
+                Rectangle { width: Theme.gap-lg; }
+                VerticalLayout {
+                    alignment: end;
+                    HorizontalLayout {
+                        spacing: Theme.gap-xs;
+                        NavTab { text: "Library"; active: root.screen == 0; clicked => { root.screen = 0; } }
+                        NavTab { text: "Uploads"; active: root.screen == 1; clicked => { root.screen = 1; } }
+                        NavTab { text: "Settings"; active: root.screen == 2; clicked => { root.screen = 2; root.settings-opened(); } }
+                    }
+                }
                 Rectangle { horizontal-stretch: 1; }
                 VerticalLayout {
                     alignment: center;
@@ -146,59 +166,102 @@ export component MainWindow inherits Window {
                         background: root.connection.state == 1 ? Theme.green : root.connection.state == 2 ? Theme.yellow : root.connection.state == 3 ? Theme.red : Theme.paper;
                     }
                 }
-                MonoLabel { text: root.connection.text; color: Theme.ink; overflow: elide; max-width: 460px; }
-                VerticalLayout {
-                    alignment: center;
-                    Button {
-                        text: root.show-settings ? "Back to videos" : "Settings";
-                        clicked => {
-                            root.show-settings = !root.show-settings;
-                            if root.show-settings { root.settings-opened(); }
-                        }
-                    }
-                }
+                MonoLabel { text: root.connection.text; color: Theme.ink; overflow: elide; max-width: 360px; }
                 Rectangle { width: Theme.gap; }
                 WindowButton { kind: "min"; clicked => { root.win-btn("min"); } }
                 WindowButton { kind: root.is-maximized ? "restore" : "max"; clicked => { root.win-btn("max"); } }
                 WindowButton { kind: "close"; clicked => { root.win-btn("close"); } }
             }
-            Rectangle { y: parent.height - Theme.border; height: Theme.border; background: Theme.ink; }
         }
-        HorizontalLayout {
+        Rectangle {
             vertical-stretch: 1;
-            padding: Theme.gap-lg;
-            spacing: Theme.gap-lg;
-            sidebar := Sidebar {
-                width: 240px;
-                folders: root.folders;
-                breadcrumb: root.breadcrumb;
-                unfiled-count: root.unfiled-count;
-                drag-data: root.drag-data;
-                selected-folder: root.selected-folder;
-                selected-linked: root.selected-folder-linked;
-                playlist-names: root.playlist-names;
+            Rectangle {
+              visible: root.screen == 0;
+              HorizontalLayout {
+                padding: Theme.gap-lg;
+                spacing: Theme.gap-lg;
+                sidebar := Sidebar {
+                    width: 240px;
+                    folders: root.folders;
+                    breadcrumb: root.breadcrumb;
+                    unfiled-count: root.unfiled-count;
+                    drag-data: root.drag-data;
+                    selected-folder: root.selected-folder;
+                    selected-linked: root.selected-folder-linked;
+                    playlist-names: root.playlist-names;
+                }
+                list := VideoList {
+                    horizontal-stretch: 1;
+                    videos: root.videos;
+                    selected-video: root.selected-video;
+                    page: root.page;
+                    page-count: root.page-count;
+                    total-text: root.total-text;
+                    busy: root.busy;
+                    selection-count: root.selection-count;
+                    page-all-checked: root.page-all-checked;
+                    drag-data: root.drag-data;
+                    bulk-edit => {
+                        root.bulk-edit-opened();
+                        root.show-bulk-edit = true;
+                    }
+                    edit-video(id) => {
+                        root.edit-video-opened(id);
+                        root.show-bulk-edit = true;
+                    }
+                }
+                editor := DetailsEditor {
+                    width: 340px;
+                    details: root.details;
+                    has-selection: root.has-selection;
+                    in-folder: root.selected-folder >= 0;
+                }
+              }
             }
-            list := VideoList {
-                horizontal-stretch: 1;
-                videos: root.videos;
-                selected-video: root.selected-video;
-                page: root.page;
-                page-count: root.page-count;
-                total-text: root.total-text;
-                busy: root.busy;
-                selection-count: root.selection-count;
-                page-all-checked: root.page-all-checked;
-                drag-data: root.drag-data;
-                bulk-edit => {
-                    root.bulk-edit-opened();
-                    root.show-bulk-edit = true;
+            if root.screen == 1: VerticalLayout {
+                padding: Theme.gap-lg;
+                UploadsPage {
+                    vertical-stretch: 1;
+                    jobs: root.jobs;
+                    count-active: root.count-active;
+                    count-done: root.count-done;
+                    count-failed: root.count-failed;
+                    count-blocked: root.count-blocked;
+                    paused: root.queue-paused;
+                    pause-reason: root.queue-pause-reason;
+                    file-hover: root.file-hover;
+                    folder-names: root.job-folder-names;
+                    target-text: root.upload-target-text;
+                    visibility <=> root.upload-visibility;
+                    delete-local <=> root.upload-delete;
+                    title-from-filename <=> root.upload-title-from-filename;
+                    made-for-kids <=> root.upload-made-for-kids;
+                    filter-changed(i) => { root.job-filter-changed(i); }
+                    save-job(a, b, c, d, e) => { root.save-job(a, b, c, d, e); }
+                    pause-queue => { root.pause-queue(); }
+                    resume-queue => { root.resume-queue(); }
+                    pick-files(v, d) => { root.pick-files(v, d); }
+                    pick-folder(v, d) => { root.pick-folder(v, d); }
+                    retry(id) => { root.retry-job(id); }
+                    cancel(id) => { root.cancel-job(id); }
+                    clear-finished => { root.clear-finished(); }
+                    unblock => { root.unblock(); }
                 }
             }
-            VerticalLayout {
-                width: 330px;
-                spacing: Theme.gap-lg;
-                editor := DetailsEditor { details: root.details; has-selection: root.has-selection; }
-                queue := UploadQueue { vertical-stretch: 1; file-hover: root.file-hover; jobs: root.jobs; summary: root.queue-summary; paused: root.queue-paused; pause-reason: root.queue-pause-reason; delete-default: root.settings.delete-local-default; folder-names: root.job-folder-names; }
+            if root.screen == 2: VerticalLayout {
+                padding: Theme.gap-lg;
+                SettingsPage {
+                    vertical-stretch: 1;
+                    settings: root.settings;
+                    connection: root.connection;
+                    active-mode: root.active-mode;
+                    launch-preview: root.launch-preview;
+                    folder-names: root.default-folder-names;
+                    save(s) => { root.save-settings(s); }
+                    check-connection => { root.check-connection(); }
+                    launch-chrome(s) => { root.launch-chrome(s); }
+                    close => { root.screen = 0; }
+                }
             }
         }
         Rectangle {
@@ -207,28 +270,6 @@ export component MainWindow inherits Window {
             MonoLabel { x: 14px; text: root.status-text; color: Theme.paper-2; height: parent.height; }
         }
     }
-    if root.show-settings: Rectangle {
-        x: 0; y: Theme.header-h;
-        width: root.width;
-        height: root.height - Theme.header-h;
-        background: Theme.paper;
-        TouchArea {}
-        VerticalLayout {
-            padding: Theme.gap-lg;
-            SettingsPage {
-                vertical-stretch: 1;
-                settings: root.settings;
-                connection: root.connection;
-                active-mode: root.active-mode;
-                launch-preview: root.launch-preview;
-                save(s) => { root.save-settings(s); }
-                check-connection => { root.check-connection(); }
-                launch-chrome(s) => { root.launch-chrome(s); }
-                close => { root.show-settings = false; }
-            }
-        }
-    }
-
     if root.show-bulk-edit: BulkEditDialog {
         x: 0; y: Theme.header-h;
         width: root.width;

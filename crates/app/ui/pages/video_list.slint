@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Button, Card, Check, Chip, MonoLabel, Select, TextField } from "../components/kit.slint";
+import { Button, Card, Check, Chip, MenuItem, MonoLabel, Select, TextField } from "../components/kit.slint";
 import { VideoItem } from "../types.slint";
 import { BulkBar } from "../components/bulk_bar.slint";
 
@@ -26,6 +26,13 @@ export component VideoList inherits Card {
     callback clear-selection();
     in property <data-transfer> drag-data;
     callback drag-video(string);
+    callback edit-video(string);
+    callback open-video(string, string);
+    callback delete-one(string);
+    property <string> menu-id;
+    property <length> menu-x;
+    property <length> menu-y;
+    property <bool> menu-confirm;
 
     HorizontalLayout {
         spacing: Theme.gap-sm;
@@ -74,7 +81,20 @@ export component VideoList inherits Card {
                 allow-move: true;
                 allow-copy: true;
                 changed dragging => { if self.dragging { root.drag-video(v.id); } }
-                row-ta := TouchArea { clicked => { root.select-video(v.id); } }
+                row-ta := TouchArea {
+                    clicked => { root.select-video(v.id); }
+                    double-clicked => { root.open-video(v.id, "watch"); }
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
+                            root.select-video(v.id);
+                            root.menu-id = v.id;
+                            root.menu-confirm = false;
+                            root.menu-x = self.absolute-position.x - root.absolute-position.x + self.mouse-x;
+                            root.menu-y = self.absolute-position.y - root.absolute-position.y + self.mouse-y;
+                            menu.show();
+                        }
+                    }
+                }
                 HorizontalLayout {
                     padding-left: 6px;
                     padding-right: 8px;
@@ -127,5 +147,40 @@ export component VideoList inherits Card {
         MonoLabel { text: (root.page + 1) + " / " + max(root.page-count, 1); }
         Button { text: ">"; enabled: root.page + 1 < root.page-count; clicked => { root.page-requested(root.page + 1); } }
         Rectangle { }
+    }
+
+    menu := PopupWindow {
+        x: min(root.menu-x, root.width - 190px);
+        y: min(root.menu-y, root.height - 120px);
+        width: 180px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.card;
+            border-width: Theme.border;
+            border-color: Theme.ink;
+            drop-shadow-color: Theme.ink;
+            drop-shadow-blur: 0;
+            drop-shadow-offset-x: Theme.shadow-sm;
+            drop-shadow-offset-y: Theme.shadow-sm;
+            VerticalLayout {
+                padding: Theme.border + 2px;
+                MenuItem { text: "Edit"; clicked => { menu.close(); root.edit-video(root.menu-id); } }
+                MenuItem { text: "Open on YouTube"; clicked => { menu.close(); root.open-video(root.menu-id, "watch"); } }
+                MenuItem { text: "Open in Studio"; clicked => { menu.close(); root.open-video(root.menu-id, "studio"); } }
+                Rectangle { height: 1px; background: Theme.rule; }
+                MenuItem {
+                    text: root.menu-confirm ? "Confirm delete" : "Delete";
+                    danger: true;
+                    clicked => {
+                        if root.menu-confirm {
+                            menu.close();
+                            root.delete-one(root.menu-id);
+                        } else {
+                            root.menu-confirm = true;
+                        }
+                    }
+                }
+            }
+        }
     }
 }

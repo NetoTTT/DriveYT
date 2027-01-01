@@ -151,6 +151,8 @@ pub struct JobRow {
     pub visibility: Visibility,
     pub made_for_kids: bool,
     pub folder_id: Option<FolderId>,
+    pub file_size: Option<u64>,
+    pub uploaded_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -228,6 +230,8 @@ fn job_row(j: &UploadJob) -> JobRow {
         visibility: j.visibility,
         made_for_kids: j.made_for_kids,
         folder_id: j.folder_id,
+        file_size: j.file_size,
+        uploaded_bytes: j.upload_offset,
     }
 }
 

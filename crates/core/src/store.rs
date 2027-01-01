@@ -968,6 +968,23 @@ mod settings_tests {
         let s = st.load_settings().unwrap();
         assert_eq!(s.backend, BackendMode::Studio);
         assert_eq!(s.max_concurrent, 5);
+        assert_eq!(s.default_visibility, crate::models::Visibility::Unlisted);
+        assert!(s.default_title_from_filename);
+        let upl = Settings {
+            default_visibility: crate::models::Visibility::Private,
+            default_made_for_kids: true,
+            delete_local_default: true,
+            default_title_from_filename: false,
+            default_folder_id: Some(4),
+            ..s.clone()
+        };
+        drop(st);
+        {
+            let mut st = Store::open(&path).unwrap();
+            st.save_settings(&upl).unwrap();
+        }
+        let st = Store::open(&path).unwrap();
+        assert_eq!(st.load_settings().unwrap(), upl);
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }

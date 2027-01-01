@@ -1,4 +1,5 @@
 use crate::error::{CoreError, CoreResult};
+use crate::models::{FolderId, Visibility};
 use crate::queue::QueueConfig;
 
 pub const DEFAULT_DEBUG_URL: &str = "http://127.0.0.1:9222";
@@ -47,6 +48,11 @@ pub struct Settings {
     pub chrome_path: String,
     /// Dedicated Chrome user-data dir; empty means the app default.
     pub chrome_profile_dir: String,
+    pub default_visibility: Visibility,
+    pub default_made_for_kids: bool,
+    pub default_title_from_filename: bool,
+    /// None uploads into the folder being viewed (or unfiled).
+    pub default_folder_id: Option<FolderId>,
 }
 
 impl Default for Settings {
@@ -62,6 +68,10 @@ impl Default for Settings {
             use_recycle_bin: q.deletion.use_recycle_bin,
             chrome_path: String::new(),
             chrome_profile_dir: String::new(),
+            default_visibility: Visibility::Unlisted,
+            default_made_for_kids: false,
+            default_title_from_filename: true,
+            default_folder_id: None,
         }
     }
 }
@@ -97,6 +107,10 @@ impl Settings {
         config.chunk_size = Some(self.chunk_size);
     }
 
+    pub fn upload_folder(&self, current: Option<FolderId>) -> Option<FolderId> {
+        self.default_folder_id.or(current)
+    }
+
     pub fn queue_config(&self) -> QueueConfig {
         let mut c = QueueConfig::default();
         self.apply_to(&mut c);
@@ -117,6 +131,24 @@ impl Settings {
             ("use_recycle_bin", self.use_recycle_bin.to_string()),
             ("chrome_path", self.chrome_path.trim().into()),
             ("chrome_profile_dir", self.chrome_profile_dir.trim().into()),
+            (
+                "default_visibility",
+                self.default_visibility.as_str().into(),
+            ),
+            (
+                "default_made_for_kids",
+                self.default_made_for_kids.to_string(),
+            ),
+            (
+                "default_title_from_filename",
+                self.default_title_from_filename.to_string(),
+            ),
+            (
+                "default_folder_id",
+                self.default_folder_id
+                    .map(|f| f.to_string())
+                    .unwrap_or_default(),
+            ),
         ]
     }
 
@@ -142,6 +174,19 @@ impl Settings {
                 "use_recycle_bin" => s.use_recycle_bin = v.parse().unwrap_or(s.use_recycle_bin),
                 "chrome_path" => s.chrome_path = v.into(),
                 "chrome_profile_dir" => s.chrome_profile_dir = v.into(),
+                "default_visibility" => {
+                    if let Some(vis) = Visibility::parse(v) {
+                        s.default_visibility = vis;
+                    }
+                }
+                "default_made_for_kids" => {
+                    s.default_made_for_kids = v.parse().unwrap_or(s.default_made_for_kids)
+                }
+                "default_title_from_filename" => {
+                    s.default_title_from_filename =
+                        v.parse().unwrap_or(s.default_title_from_filename)
+                }
+                "default_folder_id" => s.default_folder_id = v.parse().ok(),
                 _ => {}
             }
         }
@@ -210,10 +255,38 @@ mod tests {
             use_recycle_bin: false,
             chrome_path: "C:/chrome.exe".into(),
             chrome_profile_dir: "D:/prof".into(),
+            default_visibility: Visibility::Public,
+            default_made_for_kids: true,
+            default_title_from_filename: false,
+            default_folder_id: Some(7),
         };
         let pairs = s.to_pairs();
         let back = Settings::from_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str())));
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn upload_defaults() {
+        let d = Settings::default();
+        assert_eq!(d.default_visibility, Visibility::Unlisted);
+        assert!(!d.default_made_for_kids);
+        assert!(!d.delete_local_default);
+        assert!(d.default_title_from_filename);
+        assert_eq!(d.default_folder_id, None);
+        assert_eq!(d.upload_folder(Some(3)), Some(3));
+        let s = Settings {
+            default_folder_id: Some(9),
+            ..Default::default()
+        };
+        assert_eq!(s.upload_folder(Some(3)), Some(9));
+        let bad = Settings::from_pairs([
+            ("default_visibility", "weird"),
+            ("default_folder_id", "x"),
+            ("default_title_from_filename", "nope"),
+        ]);
+        assert_eq!(bad.default_visibility, Visibility::Unlisted);
+        assert_eq!(bad.default_folder_id, None);
+        assert!(bad.default_title_from_filename);
     }
 
     #[test]

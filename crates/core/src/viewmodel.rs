@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::models::Visibility;
-use crate::service::{BulkEdit, BulkReport};
+use crate::models::{UploadState, Visibility};
+use crate::service::{BulkEdit, BulkReport, JobRow};
 use crate::store::VideoSort;
 
 pub const VISIBILITIES: [Visibility; 3] = [
@@ -223,9 +223,209 @@ pub fn date_text(ts: Option<i64>) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+pub fn watch_url(video_id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={video_id}")
+}
+
+pub fn studio_edit_url(video_id: &str) -> String {
+    format!("https://studio.youtube.com/video/{video_id}/edit")
+}
+
+/// Accepts only plain YouTube video ids, so a URL built from one is safe to hand to the OS.
+pub fn is_video_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobGroup {
+    Active,
+    Done,
+    Failed,
+}
+
+pub fn job_group(j: &JobRow) -> JobGroup {
+    match j.state {
+        UploadState::Failed | UploadState::BlockedAuth | UploadState::BlockedLimit => {
+            JobGroup::Failed
+        }
+        UploadState::LocalDeleted | UploadState::Cancelled => JobGroup::Done,
+        UploadState::Verified if !j.delete_local_after => JobGroup::Done,
+        _ => JobGroup::Active,
+    }
+}
+
+/// Queue filter tabs: 0 all, 1 active, 2 done, 3 failed or blocked.
+pub fn job_matches_filter(j: &JobRow, filter: i32) -> bool {
+    match filter {
+        1 => job_group(j) == JobGroup::Active,
+        2 => job_group(j) == JobGroup::Done,
+        3 => job_group(j) == JobGroup::Failed,
+        _ => true,
+    }
+}
+
+/// Status chip label and tone (0 neutral, 1 working, 2 good, 3 bad, 4 attention).
+pub fn job_status(state: UploadState) -> (&'static str, i32) {
+    match state {
+        UploadState::Queued => ("Queued", 0),
+        UploadState::Uploading => ("Uploading", 1),
+        UploadState::Created | UploadState::MetadataSet | UploadState::Processing => {
+            ("Processing", 1)
+        }
+        UploadState::Verified => ("Verified", 2),
+        UploadState::LocalDeleted => ("Local deleted", 2),
+        UploadState::Failed => ("Failed", 3),
+        UploadState::BlockedAuth | UploadState::BlockedLimit => ("Blocked", 4),
+        UploadState::Cancelled => ("Cancelled", 0),
+    }
+}
+
+pub fn size_text(bytes: Option<u64>) -> String {
+    let Some(b) = bytes else { return String::new() };
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// Smoothed per-job upload speed from successive byte offsets.
+#[derive(Debug, Default)]
+pub struct SpeedTracker {
+    jobs: HashMap<i64, (u64, f64, f64)>,
+}
+
+impl SpeedTracker {
+    /// Records `bytes` uploaded at `now` (seconds) and returns bytes per second once known.
+    pub fn sample(&mut self, id: i64, bytes: u64, now: f64) -> Option<f64> {
+        let e = self.jobs.entry(id).or_insert((bytes, now, 0.0));
+        let dt = now - e.1;
+        if bytes < e.0 {
+            *e = (bytes, now, 0.0);
+        } else if dt >= 0.5 {
+            let inst = (bytes - e.0) as f64 / dt;
+            e.2 = if e.2 > 0.0 {
+                e.2 * 0.7 + inst * 0.3
+            } else {
+                inst
+            };
+            e.0 = bytes;
+            e.1 = now;
+        }
+        (e.2 > 0.0).then_some(e.2)
+    }
+
+    pub fn retain(&mut self, live: impl Fn(i64) -> bool) {
+        self.jobs.retain(|id, _| live(*id));
+    }
+}
+
+/// "12.3 MB/s, 1:05 left" style text; empty when the speed is unknown.
+pub fn speed_eta_text(speed: Option<f64>, remaining: u64) -> String {
+    let Some(sp) = speed.filter(|s| *s > 0.0) else {
+        return String::new();
+    };
+    let eta = (remaining as f64 / sp).round() as u64;
+    format!(
+        "{}/s, {} left",
+        size_text(Some(sp as u64)),
+        crate::service::format_duration(Some(eta))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urls_and_ids() {
+        assert_eq!(
+            watch_url("abc_-1"),
+            "https://www.youtube.com/watch?v=abc_-1"
+        );
+        assert_eq!(
+            studio_edit_url("abc"),
+            "https://studio.youtube.com/video/abc/edit"
+        );
+        assert!(is_video_id("dQw4w9WgXcQ"));
+        assert!(!is_video_id(""));
+        assert!(!is_video_id("a&b"));
+        assert!(!is_video_id("a b"));
+    }
+
+    fn job(state: UploadState, delete: bool) -> JobRow {
+        JobRow {
+            id: 1,
+            path: String::new(),
+            title: String::new(),
+            state,
+            progress: 0.0,
+            video_id: None,
+            error: None,
+            attempts: 0,
+            delete_local_after: delete,
+            local_deleted: false,
+            can_retry: false,
+            can_cancel: false,
+            can_edit: false,
+            description: String::new(),
+            visibility: Visibility::Private,
+            made_for_kids: false,
+            folder_id: None,
+            file_size: None,
+            uploaded_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn job_groups_and_filters() {
+        assert_eq!(
+            job_group(&job(UploadState::Queued, false)),
+            JobGroup::Active
+        );
+        assert_eq!(
+            job_group(&job(UploadState::Verified, false)),
+            JobGroup::Done
+        );
+        assert_eq!(
+            job_group(&job(UploadState::Verified, true)),
+            JobGroup::Active
+        );
+        assert_eq!(
+            job_group(&job(UploadState::BlockedLimit, false)),
+            JobGroup::Failed
+        );
+        assert!(job_matches_filter(&job(UploadState::Failed, false), 0));
+        assert!(job_matches_filter(&job(UploadState::Failed, false), 3));
+        assert!(!job_matches_filter(&job(UploadState::Failed, false), 1));
+        assert_eq!(job_status(UploadState::MetadataSet), ("Processing", 1));
+        assert_eq!(job_status(UploadState::BlockedAuth).0, "Blocked");
+    }
+
+    #[test]
+    fn sizes_and_speed() {
+        assert_eq!(size_text(None), "");
+        assert_eq!(size_text(Some(512)), "512 B");
+        assert_eq!(size_text(Some(3 * 1024 * 1024)), "3.0 MB");
+        let mut t = SpeedTracker::default();
+        assert_eq!(t.sample(1, 0, 0.0), None);
+        assert_eq!(t.sample(1, 1000, 1.0), Some(1000.0));
+        assert_eq!(speed_eta_text(Some(1000.0), 65_000), "1000 B/s, 1:05 left");
+        assert_eq!(speed_eta_text(None, 10), "");
+        t.retain(|_| false);
+        assert_eq!(t.sample(1, 5, 2.0), None);
+    }
 
     fn set(ids: &[&str]) -> BTreeSet<String> {
         ids.iter().map(|s| s.to_string()).collect()

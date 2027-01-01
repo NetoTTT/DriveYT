@@ -30,7 +30,7 @@ pub struct AppInfo {
 
 const MIB: u64 = 1024 * 1024;
 
-fn settings_to_ui(s: &Settings) -> SettingsData {
+fn settings_to_ui(s: &Settings, folder_ids: &[i64]) -> SettingsData {
     SettingsData {
         backend_index: match s.backend {
             BackendMode::Mock => 0,
@@ -44,10 +44,14 @@ fn settings_to_ui(s: &Settings) -> SettingsData {
         recycle_bin: s.use_recycle_bin,
         chrome_path: s.chrome_path.clone().into(),
         profile_dir: s.chrome_profile_dir.clone().into(),
+        default_visibility_index: visibility_index(s.default_visibility),
+        default_made_for_kids: s.default_made_for_kids,
+        default_title_from_filename: s.default_title_from_filename,
+        default_folder_index: vm::job_folder_index(folder_ids, s.default_folder_id),
     }
 }
 
-fn settings_from_ui(d: &SettingsData) -> Result<Settings, String> {
+fn settings_from_ui(d: &SettingsData, folder_ids: &[i64]) -> Result<Settings, String> {
     let num = |v: &SharedString, what: &str| -> Result<f64, String> {
         v.trim()
             .parse::<f64>()
@@ -73,7 +77,24 @@ fn settings_from_ui(d: &SettingsData) -> Result<Settings, String> {
         use_recycle_bin: d.recycle_bin,
         chrome_path: d.chrome_path.trim().to_string(),
         chrome_profile_dir: d.profile_dir.trim().to_string(),
+        default_visibility: visibility_at(d.default_visibility_index),
+        default_made_for_kids: d.default_made_for_kids,
+        default_title_from_filename: d.default_title_from_filename,
+        default_folder_id: vm::job_folder_at(folder_ids, d.default_folder_index),
     })
+}
+
+fn open_url(url: &str) -> std::io::Result<()> {
+    use std::process::Command;
+    #[cfg(windows)]
+    Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()?;
+    #[cfg(target_os = "macos")]
+    Command::new("open").arg(url).spawn()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    Command::new("xdg-open").arg(url).spawn()?;
+    Ok(())
 }
 
 fn connection_to_ui(c: &ConnectionStatus) -> ConnectionInfo {
@@ -112,6 +133,11 @@ struct UiState {
     drag_ids: Vec<String>,
     drag_folder: Option<i64>,
     dropped_files: Vec<PathBuf>,
+    folder_names: Vec<String>,
+    job_filter: i32,
+    speed: vm::SpeedTracker,
+    edit_ids: Vec<String>,
+    edit_from_selection: bool,
 }
 
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -128,6 +154,7 @@ struct Ctx {
     rt: Handle,
     state: Rc<RefCell<UiState>>,
     default_profile_dir: PathBuf,
+    started: std::time::Instant,
 }
 
 impl Ctx {
@@ -161,8 +188,35 @@ impl Ctx {
                 }
                 .into(),
             );
-            w.set_settings(settings_to_ui(&s));
+            let folder_ids = self.state.borrow().folder_ids.clone();
+            w.set_settings(settings_to_ui(&s, &folder_ids));
+            w.set_upload_visibility(visibility_index(s.default_visibility));
+            w.set_upload_made_for_kids(s.default_made_for_kids);
+            w.set_upload_delete(s.delete_local_default);
+            w.set_upload_title_from_filename(s.default_title_from_filename);
+            self.update_upload_target();
         }
+    }
+
+    fn update_upload_target(&self) {
+        let Some(w) = self.ui() else { return };
+        let current = self.state.borrow().request.filter.folder_id;
+        let target = self
+            .service
+            .settings()
+            .ok()
+            .and_then(|s| s.upload_folder(current));
+        let s = self.state.borrow();
+        let name = target
+            .and_then(|f| s.folder_ids.iter().position(|x| *x == f))
+            .and_then(|i| s.folder_names.get(i).cloned());
+        w.set_upload_target_text(
+            match name {
+                Some(n) => format!("New uploads go to folder \"{n}\""),
+                None => "New uploads stay unfiled".to_string(),
+            }
+            .into(),
+        );
     }
 
     fn check_connection(&self) {
@@ -181,7 +235,8 @@ impl Ctx {
     }
 
     fn save_settings(&self, d: SettingsData) {
-        let s = match settings_from_ui(&d) {
+        let folder_ids = self.state.borrow().folder_ids.clone();
+        let s = match settings_from_ui(&d, &folder_ids) {
             Ok(s) => s,
             Err(e) => return self.status(format!("Error: {e}")),
         };
@@ -196,7 +251,8 @@ impl Ctx {
     }
 
     fn launch_chrome(&self, d: SettingsData) {
-        let s = match settings_from_ui(&d) {
+        let folder_ids = self.state.borrow().folder_ids.clone();
+        let s = match settings_from_ui(&d, &folder_ids) {
             Ok(s) => s,
             Err(e) => return self.status(format!("Error: {e}")),
         };
@@ -225,6 +281,7 @@ impl Ctx {
             {
                 let mut s = self.state.borrow_mut();
                 s.folder_ids = tree.iter().map(|n| n.id).collect();
+                s.folder_names = tree.iter().map(|n| n.name.clone()).collect();
             }
             let names: Vec<SharedString> = tree
                 .iter()
@@ -232,8 +289,11 @@ impl Ctx {
                 .collect();
             let mut job_names: Vec<SharedString> = vec!["(no folder)".into()];
             job_names.extend(names.iter().cloned());
+            let mut default_names: Vec<SharedString> = vec!["Current folder".into()];
+            default_names.extend(names.iter().cloned());
             w.set_folder_names(model(names));
             w.set_job_folder_names(model(job_names));
+            w.set_default_folder_names(model(default_names));
             let items = tree
                 .into_iter()
                 .map(|n| FolderItem {
@@ -248,6 +308,7 @@ impl Ctx {
         }
         self.sync_linked();
         self.load_nav();
+        self.update_upload_target();
     }
 
     fn load_nav(&self) {
@@ -448,31 +509,73 @@ impl Ctx {
         let Some(snap) = self.report(self.service.queue_snapshot()) else {
             return;
         };
-        w.set_queue_summary(
-            format!(
-                "{} active, {} done, {} failed, {} blocked",
-                snap.active, snap.finished, snap.failed, snap.blocked
-            )
-            .into(),
-        );
+        w.set_count_active(snap.active as i32);
+        w.set_count_done(snap.finished as i32);
+        w.set_count_failed(snap.failed as i32);
+        w.set_count_blocked(snap.blocked as i32);
         w.set_queue_paused(snap.paused);
         w.set_queue_pause_reason(snap.pause_reason.clone().unwrap_or_default().into());
-        let folder_ids = self.state.borrow().folder_ids.clone();
+        let now = self.started.elapsed().as_secs_f64();
+        let mut st = self.state.borrow_mut();
+        let st = &mut *st;
+        st.speed.retain(|id| {
+            snap.jobs
+                .iter()
+                .any(|j| j.id == id && j.state == UploadState::Uploading)
+        });
         let items = snap
             .jobs
             .into_iter()
-            .map(|j| JobItem {
-                can_edit: j.can_edit,
-                description: j.description.into(),
-                visibility_index: visibility_index(j.visibility),
-                folder_index: vm::job_folder_index(&folder_ids, j.folder_id),
-                id: j.id as i32,
-                title: j.title.into(),
-                state: j.state.as_str().into(),
-                progress: j.progress,
-                error: j.error.unwrap_or_default().into(),
-                can_retry: j.can_retry,
-                can_cancel: j.can_cancel,
+            .filter(|j| vm::job_matches_filter(j, st.job_filter))
+            .map(|j| {
+                let (status, tone) = vm::job_status(j.state);
+                let uploading = j.state == UploadState::Uploading;
+                let speed = uploading
+                    .then(|| st.speed.sample(j.id, j.uploaded_bytes, now))
+                    .flatten();
+                let remaining = j.file_size.unwrap_or(0).saturating_sub(j.uploaded_bytes);
+                let folder_name = j
+                    .folder_id
+                    .and_then(|f| st.folder_ids.iter().position(|x| *x == f))
+                    .and_then(|i| st.folder_names.get(i).cloned())
+                    .unwrap_or_else(|| "Unfiled".into());
+                JobItem {
+                    file_name: Path::new(&j.path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| j.path.clone())
+                        .into(),
+                    folder_name: folder_name.into(),
+                    visibility_text: match j.visibility {
+                        Visibility::Private => "Private",
+                        Visibility::Unlisted => "Unlisted",
+                        Visibility::Public => "Public",
+                    }
+                    .into(),
+                    audience_text: if j.made_for_kids {
+                        "Made for kids"
+                    } else {
+                        "Not for kids"
+                    }
+                    .into(),
+                    size_text: vm::size_text(j.file_size).into(),
+                    percent_text: format!("{:.0}%", j.progress * 100.0).into(),
+                    speed_text: vm::speed_eta_text(speed, remaining).into(),
+                    status_text: status.into(),
+                    status_tone: tone,
+                    show_progress: uploading || (j.progress > 0.0 && j.progress < 1.0),
+                    can_edit: j.can_edit,
+                    description: j.description.into(),
+                    visibility_index: visibility_index(j.visibility),
+                    folder_index: vm::job_folder_index(&st.folder_ids, j.folder_id),
+                    id: j.id as i32,
+                    title: j.title.into(),
+                    state: j.state.as_str().into(),
+                    progress: j.progress,
+                    error: j.error.unwrap_or_default().into(),
+                    can_retry: j.can_retry,
+                    can_cancel: j.can_cancel,
+                }
             })
             .collect();
         w.set_jobs(model(items));
@@ -555,7 +658,11 @@ impl Ctx {
         if paths.is_empty() {
             return;
         }
-        let folder_id = self.state.borrow().request.filter.folder_id;
+        let current = self.state.borrow().request.filter.folder_id;
+        let folder_id = match self.service.settings() {
+            Ok(s) => s.upload_folder(current),
+            Err(_) => current,
+        };
         let opts = EnqueueOptions {
             folder_id,
             visibility: visibility_at(vis),
@@ -632,6 +739,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
         rt: rt.clone(),
         state: Rc::default(),
         default_profile_dir: info.default_profile_dir,
+        started: std::time::Instant::now(),
     });
 
     window.set_active_mode(label.clone().into());
@@ -656,6 +764,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
             c.sync_linked();
             c.load_nav();
             c.load_videos();
+            c.update_upload_target();
         })
     });
     window.on_create_folder(|name| {
@@ -828,14 +937,69 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
             w.set_bulk_running(false);
             w.set_bulk_finished(false);
             w.set_bulk_done(0);
-            w.set_bulk_total(c.checked_ids().len() as i32);
+            let ids = c.checked_ids();
+            w.set_bulk_total(ids.len() as i32);
             w.set_bulk_result_lines(model(Vec::new()));
+            let mut s = c.state.borrow_mut();
+            s.edit_ids = ids;
+            s.edit_from_selection = true;
+        })
+    });
+    window.on_edit_video_opened(|id| {
+        with_ctx(|c| {
+            let Some(w) = c.ui() else { return };
+            w.set_bulk_running(false);
+            w.set_bulk_finished(false);
+            w.set_bulk_done(0);
+            w.set_bulk_total(1);
+            w.set_bulk_result_lines(model(Vec::new()));
+            let mut s = c.state.borrow_mut();
+            s.edit_ids = vec![id.to_string()];
+            s.edit_from_selection = false;
+        })
+    });
+    window.on_open_video(|id, kind| {
+        with_ctx(|c| {
+            if !vm::is_video_id(&id) {
+                return;
+            }
+            let url = if kind == "studio" {
+                vm::studio_edit_url(&id)
+            } else {
+                vm::watch_url(&id)
+            };
+            match open_url(&url) {
+                Ok(()) => c.status(format!("Opened {url}")),
+                Err(e) => c.status(format!("Could not open browser: {e}")),
+            }
+        })
+    });
+    window.on_delete_one(|id| {
+        with_ctx(|c| {
+            let svc = c.service.clone();
+            let id = id.to_string();
+            {
+                let mut s = c.state.borrow_mut();
+                if s.selected.as_deref() == Some(id.as_str()) {
+                    s.selected = None;
+                }
+            }
+            c.spawn_bulk("Delete", async move { svc.bulk_delete(&[id], true).await });
+        })
+    });
+    window.on_job_filter_changed(|f| {
+        with_ctx(|c| {
+            c.state.borrow_mut().job_filter = f;
+            c.load_queue();
         })
     });
     window.on_bulk_edit_apply(|vis, aud, folder| {
         with_ctx(|c| {
             let edit = vm::bulk_edit_from(&c.state.borrow().folder_ids, vis, aud, folder);
-            let (svc, ids) = (c.service.clone(), c.checked_ids());
+            let (svc, ids, from_selection) = {
+                let s = c.state.borrow();
+                (c.service.clone(), s.edit_ids.clone(), s.edit_from_selection)
+            };
             if let Some(w) = c.ui() {
                 w.set_bulk_running(true);
                 w.set_bulk_total(ids.len() as i32);
@@ -863,7 +1027,9 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
                                 .filter(|i| i.error.is_none())
                                 .map(|i| i.video_id.clone())
                                 .collect();
-                            c.set_checked(&done, false);
+                            if from_selection {
+                                c.set_checked(&done, false);
+                            }
                             c.status(rep.summary("Edit"));
                         }
                     });
@@ -1074,9 +1240,9 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
     });
 
     window.set_status_text(label.into());
+    ctx.load_folders();
     ctx.load_settings();
     ctx.check_connection();
-    ctx.load_folders();
     ctx.load_queue();
     ctx.load_videos();
     ctx.refresh_remote();
@@ -1094,10 +1260,10 @@ mod tests {
             grace_period_secs: 5400,
             ..Default::default()
         };
-        let back = settings_from_ui(&settings_to_ui(&s)).unwrap();
+        let back = settings_from_ui(&settings_to_ui(&s, &[]), &[]).unwrap();
         assert_eq!(back, s);
-        let mut d = settings_to_ui(&s);
+        let mut d = settings_to_ui(&s, &[]);
         d.max_concurrent = "two".into();
-        assert!(settings_from_ui(&d).is_err());
+        assert!(settings_from_ui(&d, &[]).is_err());
     }
 }

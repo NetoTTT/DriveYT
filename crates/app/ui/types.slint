@@ -36,6 +36,16 @@ export struct JobItem {
     description: string,
     visibility-index: int,
     folder-index: int,
+    file-name: string,
+    folder-name: string,
+    visibility-text: string,
+    audience-text: string,
+    size-text: string,
+    percent-text: string,
+    speed-text: string,
+    status-text: string,
+    status-tone: int,
+    show-progress: bool,
 }
 
 export struct VideoDetails {
@@ -59,6 +69,10 @@ export struct SettingsData {
     recycle-bin: bool,
     chrome-path: string,
     profile-dir: string,
+    default-visibility-index: int,
+    default-made-for-kids: bool,
+    default-title-from-filename: bool,
+    default-folder-index: int,
 }
 
 export struct ConnectionInfo {

@@ -335,6 +335,7 @@ export component IconButton inherits Rectangle {
     in property <string> tip;
     in property <bool> small;
     in property <bool> danger;
+    out property <bool> hovered: ta.has-hover;
     callback clicked();
     width: root.small ? 20px : 24px;
     height: self.width;
@@ -343,10 +344,87 @@ export component IconButton inherits Rectangle {
     border-color: Theme.ink;
     property <color> fg: root.danger ? Theme.on-accent : Theme.ink;
     property <length> g: root.small ? 8px : 10px;
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
     if root.glyph == "+": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M5 0 L5 10 M0 5 L10 5"; stroke: fg; stroke-width: 2px; }
     if root.glyph == "x": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M0 0 L10 10 M10 0 L0 10"; stroke: fg; stroke-width: 2px; }
     if root.glyph == "e": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M1 9 L2 6 L7 1 L9 3 L4 8 Z"; stroke: fg; stroke-width: 1.3px; }
     if root.glyph == "d": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M1 2 L9 2 M3 2 L3 1 L7 1 L7 2 M2 2 L3 9 L7 9 L8 2"; stroke: fg; stroke-width: 1.3px; }
+    if root.glyph == "r": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M8.5 3.5 A4 4 0 1 0 9 6.5 M8.5 0.5 L8.5 3.5 L5.5 3.5"; stroke: fg; stroke-width: 1.5px; }
+    if root.glyph == "t": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M0.5 1.5 L9.5 1.5 L9.5 8.5 L0.5 8.5 Z M1.5 7.5 L4 4.5 L6 6.5 L7 5.5 L8.5 7.5"; stroke: fg; stroke-width: 1.2px; }
+    if root.glyph == "m": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M0.5 2 L4 2 L5 3 L9.5 3 L9.5 8.5 L0.5 8.5 Z M3 6 L7 6"; stroke: fg; stroke-width: 1.2px; }
     if root.glyph == "?": Text { text: "?"; color: fg; font-weight: 800; font-size: Theme.font-sm; }
+}
+
+export component Tooltip inherits Rectangle {
+    in property <string> text;
+    height: 20px;
+    width: tt.preferred-width + 12px;
+    background: Theme.ink;
+    tt := Text { text: root.text; color: Theme.card; font-family: Theme.font-mono; font-size: Theme.font-xs; }
+}
+
+export component LabeledIcon inherits Rectangle {
+    in property <string> glyph;
+    in property <string> tip;
+    in property <bool> danger;
+    callback clicked();
+    width: ib.width;
+    height: ib.height;
+    ib := IconButton { glyph: root.glyph; danger: root.danger; clicked => { root.clicked(); } }
+    if ib.hovered && root.tip != "": Tooltip {
+        text: root.tip;
+        x: (root.width - self.width) / 2;
+        y: -self.height - 4px;
+    }
+}
+
+export component NavTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+    height: 32px;
+    preferred-width: t.preferred-width + 32px;
+    horizontal-stretch: 0;
+    background: root.active ? Theme.paper : ta.has-hover ? Theme.paper-2 : Theme.manila;
+    border-width: Theme.border;
+    border-color: Theme.ink;
+    t := Text {
+        text: root.text;
+        font-family: Theme.font-display;
+        font-size: Theme.font-lg;
+        font-weight: 700;
+        color: Theme.ink;
+    }
+    if root.active: Rectangle {
+        x: Theme.border;
+        y: root.height - Theme.border;
+        width: root.width - 2 * Theme.border;
+        height: Theme.border;
+        background: Theme.paper;
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component StatusChip inherits Chip {
+    in property <int> status-tone;
+    tone: root.status-tone == 1 ? Theme.blue : root.status-tone == 2 ? Theme.green : root.status-tone == 3 ? Theme.red : root.status-tone == 4 ? Theme.yellow : Theme.paper-2;
+    text-color: root.status-tone == 1 || root.status-tone == 2 || root.status-tone == 3 ? Theme.on-accent : Theme.ink;
+}
+
+export component MenuItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> danger;
+    callback clicked();
+    height: 26px;
+    background: ta.has-hover ? (root.danger ? Theme.red : Theme.selected) : transparent;
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        text: root.text;
+        color: root.danger ? (ta.has-hover ? Theme.on-accent : Theme.red) : Theme.ink;
+        font-size: Theme.font;
+        font-weight: root.danger ? 700 : 500;
+        vertical-alignment: center;
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }

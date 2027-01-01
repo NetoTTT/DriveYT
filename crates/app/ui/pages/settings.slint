@@ -1,5 +1,5 @@
 import { Theme } from "../theme.slint";
-import { Button, Card, Check, MonoLabel, SegmentedPicker, TextField } from "../components/kit.slint";
+import { Button, Card, Check, MonoLabel, SegmentedPicker, Select, TextField } from "../components/kit.slint";
 import { SettingsData, ConnectionInfo } from "../types.slint";
 
 component Field inherits HorizontalLayout {
@@ -46,6 +46,7 @@ export component SettingsPage inherits VerticalLayout {
     in property <ConnectionInfo> connection;
     in property <string> active-mode;
     in property <string> launch-preview;
+    in property <[string]> folder-names;
     callback save(SettingsData);
     callback check-connection <=> conn.check-connection;
     callback launch-chrome(SettingsData);
@@ -62,33 +63,59 @@ export component SettingsPage inherits VerticalLayout {
             recycle-bin: bin.checked,
             chrome-path: chrome.text,
             profile-dir: prof.text,
+            default-visibility-index: dvis.current-index,
+            default-made-for-kids: daud.current-index == 1,
+            default-title-from-filename: dtff.checked,
+            default-folder-index: dfolder.current-index,
         }
     }
 
     spacing: Theme.gap-lg;
-    conn := ConnectionStatusView {
-        connection: root.connection;
-        active-mode: root.active-mode;
-        launch-preview: root.launch-preview;
-        launch-chrome => { root.launch-chrome(root.current()); }
-    }
-    Card {
-        title: "Settings";
-        Field { label: "Start mode"; backend := SegmentedPicker { model: ["Mock (offline)", "YouTube Studio via Chrome"]; current-index: root.settings.backend-index; } Rectangle { } }
-        Field { label: "Chrome debug URL"; url := TextField { text: root.settings.debug-url; mono: true; } }
-        Field { label: "Chrome executable"; chrome := TextField { text: root.settings.chrome-path; placeholder-text: "auto"; mono: true; } }
-        Field { label: "Chrome profile dir"; prof := TextField { text: root.settings.profile-dir; mono: true; } }
-        Field { label: "Max concurrent uploads"; conc := TextField { text: root.settings.max-concurrent; mono: true; } }
-        Field { label: "Chunk size (MiB)"; chunk := TextField { text: root.settings.chunk-mib; mono: true; } }
-        Field { label: "Grace before local delete (h)"; grace := TextField { text: root.settings.grace-hours; mono: true; } }
-        del := Check { text: "Delete local files after verified upload by default"; checked: root.settings.delete-local-default; }
-        bin := Check { text: "Move deleted local files to the recycle bin"; checked: root.settings.recycle-bin; }
-        HorizontalLayout {
-            spacing: Theme.gap;
-            alignment: start;
-            Button { text: "Save"; primary: true; clicked => { root.save(root.current()); } }
-            Button { text: "Back"; clicked => { root.close(); } }
+    HorizontalLayout {
+        spacing: Theme.gap-lg;
+        alignment: stretch;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: Theme.gap-lg;
+            conn := ConnectionStatusView {
+                connection: root.connection;
+                active-mode: root.active-mode;
+                launch-preview: root.launch-preview;
+                launch-chrome => { root.launch-chrome(root.current()); }
+            }
+            Card {
+                title: "Settings";
+                Field { label: "Start mode"; backend := SegmentedPicker { model: ["Mock (offline)", "YouTube Studio via Chrome"]; current-index: root.settings.backend-index; } Rectangle { } }
+                Field { label: "Chrome debug URL"; url := TextField { text: root.settings.debug-url; mono: true; } }
+                Field { label: "Chrome executable"; chrome := TextField { text: root.settings.chrome-path; placeholder-text: "auto"; mono: true; } }
+                Field { label: "Chrome profile dir"; prof := TextField { text: root.settings.profile-dir; mono: true; } }
+                Field { label: "Max concurrent uploads"; conc := TextField { text: root.settings.max-concurrent; mono: true; } }
+                Field { label: "Chunk size (MiB)"; chunk := TextField { text: root.settings.chunk-mib; mono: true; } }
+                Field { label: "Grace before local delete (h)"; grace := TextField { text: root.settings.grace-hours; mono: true; } }
+                bin := Check { text: "Move deleted local files to the recycle bin"; checked: root.settings.recycle-bin; }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: Theme.gap-lg;
+            Card {
+                title: "Upload defaults";
+                tab-color: Theme.yellow;
+                Text { text: "Used for new files in the Uploads screen."; color: Theme.ink-2; font-size: Theme.font-sm; }
+                Field { label: "Visibility"; dvis := SegmentedPicker { model: ["Private", "Unlisted", "Public"]; current-index: root.settings.default-visibility-index; } Rectangle { } }
+                Field { label: "Audience"; daud := SegmentedPicker { model: ["Not made for kids", "Made for kids"]; current-index: root.settings.default-made-for-kids ? 1 : 0; } Rectangle { } }
+                Field { label: "Target folder"; dfolder := Select { model: root.folder-names; current-index: root.settings.default-folder-index; horizontal-stretch: 1; } }
+                dtff := Check { text: "Title from file name"; checked: root.settings.default-title-from-filename; }
+                del := Check { text: "Delete local file after verified upload"; checked: root.settings.delete-local-default; }
+            }
+            HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: end;
+                Button { text: "Back"; clicked => { root.close(); } }
+                Button { text: "Save settings"; primary: true; clicked => { root.save(root.current()); } }
+            }
+            Rectangle { vertical-stretch: 1; }
         }
     }
-    Rectangle { vertical-stretch: 1; }
 }

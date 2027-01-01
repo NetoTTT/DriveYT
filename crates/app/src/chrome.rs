@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use slint::winit_030::winit::window::ResizeDirection;
 use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::winit::window::ResizeDirection;
 use slint::{ComponentHandle, Timer};
 
 use crate::MainWindow;
