@@ -32,6 +32,7 @@ export component MainWindow inherits Window {
     in property <int> selection-count;
     in property <bool> page-all-checked;
     in property <[string]> folder-names;
+    in property <[string]> playlist-names;
     in-out property <bool> show-settings;
     in property <SettingsData> settings;
     in property <ConnectionInfo> connection;
@@ -59,6 +60,8 @@ export component MainWindow inherits Window {
     callback add-selected-to-folder <=> sidebar.add-selected-to-folder;
     callback toggle-playlist <=> sidebar.toggle-playlist;
     callback resync-playlists <=> sidebar.resync-playlists;
+    callback load-playlists <=> sidebar.load-playlists;
+    callback link-existing-playlist <=> sidebar.link-existing-playlist;
     callback delete-video <=> editor.delete-video;
     callback select-video <=> list.select-video;
     callback query-changed <=> list.query-changed;
@@ -98,6 +101,7 @@ export component MainWindow inherits Window {
                 folders: root.folders;
                 selected-folder: root.selected-folder;
                 selected-linked: root.selected-folder-linked;
+                playlist-names: root.playlist-names;
             }
             list := VideoList {
                 horizontal-stretch: 1;

@@ -1,0 +1,9 @@
+{
+  "videos": [
+    { "videoId": "abc123", "title": "First" },
+    { "videoId": "def456", "title": "Second", "unknownField": { "x": 1 } },
+    { "videoId": "ghi789" },
+    { "title": "Deleted video" }
+  ],
+  "nextPageToken": "NEXT"
+}

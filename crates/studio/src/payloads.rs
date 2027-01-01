@@ -13,6 +13,9 @@ pub const LIST_CREATOR_PLAYLISTS: &str = "creator/list_creator_playlists";
 pub const PLAYLIST_CREATE: &str = "playlist/create";
 pub const EDIT_PLAYLIST: &str = "browse/edit_playlist";
 pub const VIDEO_DELETE: &str = "video/delete";
+pub const LIST_CREATOR_PLAYLIST_VIDEOS: &str = "creator/list_creator_playlist_videos";
+/// Unverified against a live call; mirrors playlist/create.
+pub const PLAYLIST_DELETE: &str = "playlist/delete";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ListOrder {
@@ -206,6 +209,22 @@ pub fn playlist_remove_videos(playlist_id: &str, video_ids: &[&str]) -> Value {
     json!({ "playlistId": playlist_id, "actions": actions })
 }
 
+pub fn list_creator_playlist_videos(playlist_id: &str, page_token: Option<&str>) -> Value {
+    let mut body = json!({
+        "playlistId": playlist_id,
+        "pageSize": 100,
+        "mask": { "videoId": true },
+    });
+    if let Some(t) = page_token {
+        body["pageToken"] = json!(t);
+    }
+    body
+}
+
+pub fn playlist_delete(playlist_id: &str) -> Value {
+    json!({ "playlistId": playlist_id })
+}
+
 pub fn video_delete(video_id: &str) -> Value {
     json!({ "videoId": video_id })
 }
@@ -345,7 +364,7 @@ pub struct VideosResponse {
     pub videos_total_size: Option<u64>,
 }
 
-pub use driveyt_core::driver::{PlaylistInfo, PlaylistPage};
+pub use driveyt_core::driver::{PlaylistInfo, PlaylistItemsPage, PlaylistPage};
 
 fn parse_json<T: for<'de> Deserialize<'de>>(text: &str) -> CoreResult<T> {
     serde_json::from_str(text).map_err(|e| CoreError::Driver(format!("bad response: {e}")))
@@ -456,6 +475,32 @@ pub fn parse_playlist_page(body: &str) -> CoreResult<PlaylistPage> {
     })
 }
 
+fn item_video_id(item: &Value) -> Option<String> {
+    ["/videoId", "/video/videoId", "/playlistVideo/videoId", "/playlistItem/videoId"]
+        .iter()
+        .find_map(|p| item.pointer(p)?.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+pub fn parse_playlist_items_page(body: &str) -> CoreResult<PlaylistItemsPage> {
+    let v: Value = parse_json(body)?;
+    let video_ids = ["videos", "items", "playlistVideos"]
+        .iter()
+        .find_map(|k| v.get(k)?.as_array())
+        .map(|arr| arr.iter().filter_map(item_video_id).collect())
+        .unwrap_or_default();
+    let next_token = v
+        .get("nextPageToken")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(String::from);
+    Ok(PlaylistItemsPage {
+        video_ids,
+        next_token,
+    })
+}
+
 pub fn parse_playlist_id(body: &str) -> CoreResult<String> {
     let v: Value = parse_json(body)?;
     v.get("playlistId")
@@ -472,6 +517,30 @@ mod tests {
     const GET: &str = include_str!("../tests/fixtures/get_creator_videos_processing.json");
     const THUMB: &str = include_str!("../tests/fixtures/metadata_update_thumbnail.json");
     const PLAYLISTS: &str = include_str!("../tests/fixtures/list_creator_playlists.json");
+    const PLAYLIST_ITEMS: &str =
+        include_str!("../tests/fixtures/list_creator_playlist_videos.json");
+
+    #[test]
+    fn playlist_items_body_and_parsing() {
+        let b = list_creator_playlist_videos("PL1", Some("tok"));
+        assert_eq!(b["playlistId"], "PL1");
+        assert_eq!(b["pageToken"], "tok");
+        assert!(list_creator_playlist_videos("PL1", None).get("pageToken").is_none());
+        assert_eq!(playlist_delete("PL1"), json!({"playlistId": "PL1"}));
+
+        let page = parse_playlist_items_page(PLAYLIST_ITEMS).unwrap();
+        assert_eq!(page.video_ids, ["abc123", "def456", "ghi789"]);
+        assert_eq!(page.next_token.as_deref(), Some("NEXT"));
+
+        let alt = parse_playlist_items_page(
+            r#"{"items":[{"video":{"videoId":"z"}},{"bad":1}],"nextPageToken":""}"#,
+        )
+        .unwrap();
+        assert_eq!(alt.video_ids, ["z"]);
+        assert!(alt.next_token.is_none());
+        assert!(parse_playlist_items_page("{}").unwrap().video_ids.is_empty());
+        assert!(parse_playlist_items_page("not json").is_err());
+    }
 
     #[test]
     fn list_body_has_filter_order_and_token() {

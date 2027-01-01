@@ -26,6 +26,12 @@ pub struct PlaylistPage {
     pub next_token: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaylistItemsPage {
+    pub video_ids: Vec<VideoId>,
+    pub next_token: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadRequest {
     pub path: String,
@@ -101,6 +107,12 @@ pub trait StudioDriver: Send + Sync {
         visibility: Visibility,
         video_ids: &[VideoId],
     ) -> CoreResult<String>;
+    async fn list_playlist_items(
+        &self,
+        playlist_id: &str,
+        page_token: Option<String>,
+    ) -> CoreResult<PlaylistItemsPage>;
+    async fn delete_playlist(&self, playlist_id: &str) -> CoreResult<()>;
     async fn add_to_playlist(&self, playlist_id: &str, video_ids: &[VideoId]) -> CoreResult<()>;
     async fn remove_from_playlist(
         &self,
@@ -134,6 +146,8 @@ pub enum MockOp {
     CreatePlaylist,
     AddToPlaylist,
     RemoveFromPlaylist,
+    ListPlaylistItems,
+    DeletePlaylist,
     Thumbnail,
     Session,
 }
@@ -187,6 +201,8 @@ pub struct MockDriver {
     pub polls_until_processed: u32,
     /// Pretend to be a real backend so connection checks run.
     pub live: bool,
+    /// Page size for list_playlist_items (0 = everything in one page).
+    pub playlist_page_size: usize,
     state: Mutex<MockState>,
 }
 
@@ -197,6 +213,7 @@ impl Default for MockDriver {
             chunk_size: 4,
             polls_until_processed: 0,
             live: false,
+            playlist_page_size: 0,
             state: Mutex::default(),
         }
     }
@@ -465,6 +482,40 @@ impl StudioDriver for MockDriver {
             video_ids.to_vec(),
         ));
         Ok(id)
+    }
+
+    async fn list_playlist_items(
+        &self,
+        playlist_id: &str,
+        page_token: Option<String>,
+    ) -> CoreResult<PlaylistItemsPage> {
+        let st = self.enter(MockOp::ListPlaylistItems)?;
+        let (_, vids) = st
+            .playlists
+            .iter()
+            .find(|(p, _)| p.id == playlist_id)
+            .ok_or_else(|| CoreError::NotFound(playlist_id.into()))?;
+        let start: usize = page_token.and_then(|t| t.parse().ok()).unwrap_or(0);
+        let size = if self.playlist_page_size == 0 {
+            vids.len().max(1)
+        } else {
+            self.playlist_page_size
+        };
+        let end = (start + size).min(vids.len());
+        Ok(PlaylistItemsPage {
+            video_ids: vids.get(start..end).unwrap_or_default().to_vec(),
+            next_token: (end < vids.len()).then(|| end.to_string()),
+        })
+    }
+
+    async fn delete_playlist(&self, playlist_id: &str) -> CoreResult<()> {
+        let mut st = self.enter(MockOp::DeletePlaylist)?;
+        let before = st.playlists.len();
+        st.playlists.retain(|(p, _)| p.id != playlist_id);
+        if st.playlists.len() == before {
+            return Err(CoreError::NotFound(playlist_id.into()));
+        }
+        Ok(())
     }
 
     async fn add_to_playlist(&self, playlist_id: &str, video_ids: &[VideoId]) -> CoreResult<()> {

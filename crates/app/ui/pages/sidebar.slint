@@ -1,4 +1,4 @@
-import { Button, LineEdit, ListView } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
 import { Panel } from "../components/panel.slint";
 import { FolderItem } from "../types.slint";
 
@@ -9,7 +9,10 @@ export component Sidebar inherits Panel {
     callback select-folder(int);
     callback create-folder(string);
     callback rename-folder(int, string);
-    callback delete-folder(int);
+    callback delete-folder(int, bool);
+    callback load-playlists();
+    callback link-existing-playlist(int, int);
+    in property <[string]> playlist-names;
     callback add-selected-to-folder(int);
     callback toggle-playlist(int);
     callback resync-playlists();
@@ -45,8 +48,13 @@ export component Sidebar inherits Panel {
         Button {
             text: "Delete";
             enabled: root.selected-folder >= 0;
-            clicked => { root.delete-folder(root.selected-folder); }
+            clicked => { root.delete-folder(root.selected-folder, also-playlist.checked); also-playlist.checked = false; }
         }
+    }
+    also-playlist := CheckBox {
+        text: "Also delete linked playlist";
+        checked: false;
+        enabled: root.selected-folder >= 0;
     }
     Button {
         text: "Add selected video here";
@@ -61,5 +69,17 @@ export component Sidebar inherits Panel {
             clicked => { root.toggle-playlist(root.selected-folder); }
         }
         Button { text: "Resync"; clicked => { root.resync-playlists(); } }
+    }
+    playlist-picker := ComboBox {
+        model: root.playlist-names;
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        Button { text: "Load playlists"; clicked => { root.load-playlists(); } }
+        Button {
+            text: "Link existing";
+            enabled: root.selected-folder >= 0 && root.playlist-names.length > 0;
+            clicked => { root.link-existing-playlist(root.selected-folder, playlist-picker.current-index); }
+        }
     }
 }

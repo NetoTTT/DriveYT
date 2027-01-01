@@ -118,6 +118,7 @@ struct UiState {
     checked: BTreeSet<String>,
     page_ids: Vec<String>,
     folder_ids: Vec<i64>,
+    playlist_ids: Vec<String>,
     thumb_tried: HashSet<String>,
 }
 
@@ -597,15 +598,70 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
             c.report(c.service.rename_folder(id as i64, name.trim()));
         })
     });
-    window.on_delete_folder(|id| {
+    window.on_delete_folder(|id, delete_playlist| {
         with_ctx(|c| {
-            if c.report(c.service.delete_folder(id as i64)).is_some() {
-                c.state.borrow_mut().request.filter.folder_id = None;
-                if let Some(w) = c.ui() {
-                    w.set_selected_folder(-1);
-                }
-                c.load_videos();
-            }
+            let svc = c.service.clone();
+            let weak = c.window.clone();
+            c.rt.spawn(async move {
+                let r = svc
+                    .delete_folder_with_playlists(id as i64, delete_playlist)
+                    .await;
+                let _ = weak.upgrade_in_event_loop(move |w| match r {
+                    Ok(n) => {
+                        w.set_status_text(format!("Deleted {n} folder(s)").into());
+                        with_ctx(|c| {
+                            c.state.borrow_mut().request.filter.folder_id = None;
+                            w.set_selected_folder(-1);
+                            c.sync_linked();
+                            c.load_videos();
+                        });
+                    }
+                    Err(e) => w.set_status_text(format!("Error: {e}").into()),
+                });
+            });
+        })
+    });
+    window.on_load_playlists(|| {
+        with_ctx(|c| {
+            let svc = c.service.clone();
+            let weak = c.window.clone();
+            c.rt.spawn(async move {
+                let r = svc.list_playlists().await;
+                let _ = weak.upgrade_in_event_loop(move |w| match r {
+                    Ok(list) => {
+                        w.set_status_text(format!("Loaded {} playlist(s)", list.len()).into());
+                        let names: Vec<SharedString> = list
+                            .iter()
+                            .map(|p| match p.video_count {
+                                Some(n) => format!("{} ({n})", p.title).into(),
+                                None => p.title.clone().into(),
+                            })
+                            .collect();
+                        w.set_playlist_names(model(names));
+                        with_ctx(|c| {
+                            c.state.borrow_mut().playlist_ids =
+                                list.into_iter().map(|p| p.id).collect();
+                        });
+                    }
+                    Err(e) => w.set_status_text(format!("Error: {e}").into()),
+                });
+            });
+        })
+    });
+    window.on_link_existing_playlist(|folder, index| {
+        with_ctx(|c| {
+            let Some(id) = c.state.borrow().playlist_ids.get(index as usize).cloned() else {
+                c.status("Pick a playlist first");
+                return;
+            };
+            let svc = c.service.clone();
+            c.spawn(
+                async move {
+                    svc.link_folder_playlist(folder as i64, PlaylistLink::Existing(id))
+                        .await
+                },
+                |pl| format!("Linked to existing playlist {pl}"),
+            );
         })
     });
     window.on_add_selected_to_folder(|id| {

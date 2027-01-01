@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use chromiumoxide::{Browser, Page};
 use driveyt_core::driver::{
-    PlaylistPage, ProcessingInfo, StudioDriver, UploadProgress, UploadRequest, VideoMetadata,
+    PlaylistItemsPage, PlaylistPage, ProcessingInfo, StudioDriver, UploadProgress, UploadRequest, VideoMetadata,
     VideoPage,
 };
 use driveyt_core::models::{Video, VideoId, Visibility};
@@ -232,6 +232,29 @@ impl CdpStudioDriver {
         payloads::parse_playlist_id(&body)
     }
 
+    pub async fn list_playlist_items(
+        &self,
+        playlist_id: &str,
+        page_token: Option<&str>,
+    ) -> CoreResult<PlaylistItemsPage> {
+        let body = self
+            .call(
+                payloads::LIST_CREATOR_PLAYLIST_VIDEOS,
+                &payloads::list_creator_playlist_videos(playlist_id, page_token),
+            )
+            .await?;
+        payloads::parse_playlist_items_page(&body)
+    }
+
+    pub async fn delete_playlist(&self, playlist_id: &str) -> CoreResult<()> {
+        self.call(
+            payloads::PLAYLIST_DELETE,
+            &payloads::playlist_delete(playlist_id),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn add_to_playlist(&self, playlist_id: &str, video_ids: &[&str]) -> CoreResult<()> {
         self.call(
             payloads::EDIT_PLAYLIST,
@@ -432,6 +455,18 @@ impl StudioDriver for CdpStudioDriver {
         video_ids: &[VideoId],
     ) -> CoreResult<String> {
         CdpStudioDriver::create_playlist(self, title, visibility, &str_refs(video_ids)).await
+    }
+
+    async fn list_playlist_items(
+        &self,
+        playlist_id: &str,
+        page_token: Option<String>,
+    ) -> CoreResult<PlaylistItemsPage> {
+        CdpStudioDriver::list_playlist_items(self, playlist_id, page_token.as_deref()).await
+    }
+
+    async fn delete_playlist(&self, playlist_id: &str) -> CoreResult<()> {
+        CdpStudioDriver::delete_playlist(self, playlist_id).await
     }
 
     async fn add_to_playlist(&self, playlist_id: &str, video_ids: &[VideoId]) -> CoreResult<()> {
