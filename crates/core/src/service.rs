@@ -2397,7 +2397,7 @@ mod tests {
         );
         s.debug_url = "http://127.0.0.1:9333".into();
         assert!(env.svc.save_settings(&s).unwrap());
-        s.backend = crate::settings::BackendMode::Studio;
+        s.backend = crate::settings::BackendMode::Webview;
         assert!(env.svc.save_settings(&s).unwrap());
         assert_eq!(env.svc.settings().unwrap(), s);
         s.chunk_size = 1;

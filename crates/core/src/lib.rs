@@ -3,6 +3,7 @@ pub mod driver;
 pub mod error;
 pub mod folders;
 pub mod identity;
+pub mod log;
 pub mod media;
 pub mod models;
 pub mod queue;

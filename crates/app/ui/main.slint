@@ -5,11 +5,18 @@ import { UploadsPage } from "pages/upload_queue.slint";
 import { DetailsEditor } from "pages/details.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { Theme } from "theme.slint";
-import { MonoLabel, NavTab } from "components/kit.slint";
+import { Button, Card, MonoLabel, NavTab } from "components/kit.slint";
 import { BulkEditDialog } from "components/bulk_edit_dialog.slint";
 import { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo, WatchItem, WatchFileItem, WatchCrumb, WatchDirItem } from "types.slint";
 
 export { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo, WatchItem, WatchFileItem, WatchCrumb, WatchDirItem }
+
+export component LoginHost inherits Window {
+    title: "Sign in to YouTube - DriveYT";
+    preferred-width: 520px;
+    preferred-height: 720px;
+    background: white;
+}
 
 export component MainWindow inherits Window {
     title: "DriveYT";
@@ -83,6 +90,14 @@ export component MainWindow inherits Window {
     callback check-connection();
     callback launch-chrome(SettingsData);
     callback settings-opened();
+    // 0 mock, 1 built-in browser, 2 Chrome (CDP)
+    in property <int> backend-mode;
+    in property <string> log-path;
+    in property <string> notice-text;
+    callback sign-in();
+    callback sign-out();
+    callback switch-account();
+    callback dismiss-notice();
 
     callback toggle-check <=> list.toggle-check;
     callback check-page <=> list.check-page;
@@ -281,6 +296,33 @@ export component MainWindow inherits Window {
                     unblock => { root.unblock(); }
                 }
             }
+            if root.screen != 2 && root.backend-mode == 1 && root.connection.state == 2: Rectangle {
+                background: Theme.paper;
+                TouchArea { }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        Card {
+                            title: "Connect your YouTube account";
+                            tab-color: Theme.yellow;
+                            width: 460px;
+                            Text {
+                                text: "DriveYT uses its own built-in browser to talk to YouTube Studio. Sign in once in the window that opens; DriveYT keeps the session in its own profile and never uses your everyday browser.";
+                                wrap: word-wrap;
+                                color: Theme.ink;
+                            }
+                            HorizontalLayout {
+                                spacing: Theme.gap;
+                                alignment: start;
+                                Button { text: "Sign in"; primary: true; clicked => { root.sign-in(); } }
+                                Button { text: "Check again"; clicked => { root.check-connection(); } }
+                                Button { text: "Settings"; clicked => { root.screen = 2; root.settings-opened(); } }
+                            }
+                        }
+                    }
+                }
+            }
             if root.screen == 2: VerticalLayout {
                 padding: Theme.gap-lg;
                 SettingsPage {
@@ -293,8 +335,24 @@ export component MainWindow inherits Window {
                     save(s) => { root.save-settings(s); }
                     check-connection => { root.check-connection(); }
                     launch-chrome(s) => { root.launch-chrome(s); }
+                    backend-mode: root.backend-mode;
+                    log-path: root.log-path;
+                    sign-in => { root.sign-in(); }
+                    sign-out => { root.sign-out(); }
+                    switch-account => { root.switch-account(); }
                     close => { root.screen = 0; }
                 }
+            }
+        }
+        if root.notice-text != "": Rectangle {
+            height: 32px;
+            background: Theme.yellow;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 8px;
+                spacing: Theme.gap;
+                Text { text: root.notice-text; color: Theme.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                VerticalLayout { alignment: center; Button { text: "Dismiss"; clicked => { root.dismiss-notice(); } } }
             }
         }
         Rectangle {

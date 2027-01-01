@@ -26,6 +26,8 @@ use crate::{
 pub struct AppInfo {
     pub label: String,
     pub default_profile_dir: PathBuf,
+    pub mode: BackendMode,
+    pub log_path: PathBuf,
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -34,10 +36,7 @@ const WATCH_ROWS_PAGE: usize = 300;
 
 fn settings_to_ui(s: &Settings, folder_ids: &[i64]) -> SettingsData {
     SettingsData {
-        backend_index: match s.backend {
-            BackendMode::Mock => 0,
-            BackendMode::Studio => 1,
-        },
+        backend_index: s.backend.index(),
         debug_url: s.debug_url.clone().into(),
         max_concurrent: s.max_concurrent.to_string().into(),
         chunk_mib: format!("{}", s.chunk_size as f64 / MIB as f64).into(),
@@ -64,11 +63,7 @@ fn settings_from_ui(d: &SettingsData, folder_ids: &[i64]) -> Result<Settings, St
             .ok_or_else(|| format!("{what} must be a number"))
     };
     Ok(Settings {
-        backend: if d.backend_index == 1 {
-            BackendMode::Studio
-        } else {
-            BackendMode::Mock
-        },
+        backend: BackendMode::from_index(d.backend_index),
         debug_url: d.debug_url.trim().to_string(),
         max_concurrent: d
             .max_concurrent
@@ -95,6 +90,7 @@ fn settings_from_ui(d: &SettingsData, folder_ids: &[i64]) -> Result<Settings, St
             .trim()
             .parse()
             .map_err(|_| "uploads per day must be a whole number".to_string())?,
+        live_guard_done: false,
     })
 }
 
@@ -174,6 +170,7 @@ struct Ctx {
     state: Rc<RefCell<UiState>>,
     default_profile_dir: PathBuf,
     started: std::time::Instant,
+    mode: BackendMode,
 }
 
 impl Ctx {
@@ -255,10 +252,15 @@ impl Ctx {
 
     fn save_settings(&self, d: SettingsData) {
         let folder_ids = self.state.borrow().folder_ids.clone();
-        let s = match settings_from_ui(&d, &folder_ids) {
+        let mut s = match settings_from_ui(&d, &folder_ids) {
             Ok(s) => s,
             Err(e) => return self.status(format!("Error: {e}")),
         };
+        s.live_guard_done = self
+            .service
+            .settings()
+            .map(|c| c.live_guard_done)
+            .unwrap_or(false);
         if let Some(restart) = self.report(self.service.save_settings(&s)) {
             self.load_settings();
             self.status(if restart {
@@ -286,6 +288,44 @@ impl Ctx {
                 launch.port
             )),
             Err(e) => self.status(format!("Could not launch Chrome: {e}")),
+        }
+    }
+
+    fn sign_in(&self) {
+        if self.mode != BackendMode::Webview {
+            return self.status("Sign-in is only used with the built-in browser backend");
+        }
+        match crate::webview::open_sign_in() {
+            Ok(()) => self.status("Sign in to YouTube in the DriveYT window that opened"),
+            Err(e) => self.status(format!("Could not open sign-in: {e}")),
+        }
+    }
+
+    fn sign_out(&self, then_sign_in: bool) {
+        if self.mode != BackendMode::Webview {
+            return self.status("Sign-out is only used with the built-in browser backend");
+        }
+        if let Err(e) = crate::webview::sign_out() {
+            return self.status(format!("Could not sign out: {e}"));
+        }
+        self.status("Signed out of YouTube in the built-in browser");
+        if then_sign_in {
+            self.sign_in();
+        }
+    }
+
+    fn guard_live_backend(&self) {
+        if !self.mode.is_live() {
+            return;
+        }
+        if let Some(n) = self.report(self.service.pause_watches_for_live_backend())
+            && n > 0
+            && let Some(w) = self.ui()
+        {
+            w.set_notice_text(
+                "Watched folders were paused. Resume them when you are ready.".into(),
+            );
+            self.load_watches();
         }
     }
 
@@ -797,7 +837,7 @@ impl Ctx {
         vm::prune_selection(&kept, &mut s.checked, &mut s.selected, &mut s.drag_ids);
     }
 
-    fn handle(&self, ev: ServiceEvent) {
+    fn handle(self: &Rc<Self>, ev: ServiceEvent) {
         match ev {
             ServiceEvent::VideosChanged => {
                 self.prune_selection();
@@ -810,8 +850,12 @@ impl Ctx {
             }
             ServiceEvent::QueueChanged => self.load_queue(),
             ServiceEvent::ConnectionChanged(st) => {
+                let connected = matches!(st, ConnectionStatus::Connected { .. });
                 if let Some(w) = self.ui() {
                     w.set_connection(connection_to_ui(&st));
+                }
+                if connected && self.mode == BackendMode::Webview {
+                    self.refresh_remote();
                 }
             }
             ServiceEvent::BulkProgress { done, total } => {
@@ -928,6 +972,11 @@ thread_local! {
     static CTX: RefCell<Option<Rc<Ctx>>> = const { RefCell::new(None) };
 }
 
+/// Called by the webview host whenever the hidden Studio page finished loading.
+pub fn on_studio_ready() {
+    with_ctx(|c| c.check_connection());
+}
+
 fn with_ctx(f: impl FnOnce(&Rc<Ctx>)) {
     CTX.with(|c| {
         if let Some(ctx) = c.borrow().as_ref() {
@@ -945,9 +994,22 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
         state: Rc::default(),
         default_profile_dir: info.default_profile_dir,
         started: std::time::Instant::now(),
+        mode: info.mode,
     });
 
     window.set_active_mode(label.clone().into());
+    window.set_backend_mode(info.mode.index());
+    window.set_log_path(info.log_path.display().to_string().into());
+    window.on_sign_in(|| with_ctx(|c| c.sign_in()));
+    window.on_sign_out(|| with_ctx(|c| c.sign_out(false)));
+    window.on_switch_account(|| with_ctx(|c| c.sign_out(true)));
+    window.on_dismiss_notice(|| {
+        with_ctx(|c| {
+            if let Some(w) = c.ui() {
+                w.set_notice_text("".into());
+            }
+        })
+    });
     window.on_settings_opened(|| with_ctx(|c| c.load_settings()));
     window.on_save_settings(|d| with_ctx(|c| c.save_settings(d)));
     window.on_check_connection(|| with_ctx(|c| c.check_connection()));
@@ -1538,7 +1600,15 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
     window.set_status_text(label.into());
     ctx.load_folders();
     ctx.load_settings();
-    ctx.check_connection();
+    ctx.guard_live_backend();
+    if info.mode == BackendMode::Webview {
+        window.set_connection(ConnectionInfo {
+            state: 0,
+            text: "Loading YouTube Studio...".into(),
+        });
+    } else {
+        ctx.check_connection();
+    }
     ctx.load_queue();
     ctx.load_videos();
     ctx.refresh_remote();
@@ -1551,7 +1621,7 @@ mod tests {
     #[test]
     fn settings_ui_roundtrip() {
         let s = Settings {
-            backend: BackendMode::Studio,
+            backend: BackendMode::Cdp,
             chunk_size: 8 * MIB,
             grace_period_secs: 5400,
             ..Default::default()

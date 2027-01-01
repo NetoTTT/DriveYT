@@ -1,6 +1,6 @@
 # DriveYT architecture
 
-DriveYT is a native desktop wrapper around YouTube Studio that treats a channel as a video drive: a batch upload queue, optional safe deletion of local files after processing is confirmed, virtual folders (optionally mirrored to playlists), a paged/filtered/sorted video list, and single or bulk editing of details, thumbnails and visibility. It does not use the YouTube Data API. The app drives the **user's own browser session** on YouTube Studio and calls Studio's internal `youtubei/v1/*` endpoints from inside the page. Source material: [studio/README.md](studio/README.md).
+DriveYT is a native desktop wrapper around YouTube Studio that treats a channel as a video drive: a batch upload queue, optional safe deletion of local files after processing is confirmed, virtual folders (optionally mirrored to playlists), a paged/filtered/sorted video list, and single or bulk editing of details, thumbnails and visibility. It does not use the YouTube Data API. The app drives a **browser session on YouTube Studio** (by default DriveYT's own embedded webview and profile) and calls Studio's internal `youtubei/v1/*` endpoints from inside the page. Source material: [studio/README.md](studio/README.md).
 
 ## 1. Components
 
@@ -16,30 +16,48 @@ DriveYT is a native desktop wrapper around YouTube Studio that treats a channel 
 +--------------------------|-------------------------------+
                            v
 +---------------- crates/studio ---------------------------+
-| CdpStudioDriver (chromiumoxide) | payloads.rs | bridge.js |
+| BridgeDriver<P: PageEval> | payloads.rs | bridge.js       |
+|   WebviewPage (default)   |   CdpPage (advanced)          |
 | ChromeLaunch helper | HTTP thumbnail fetcher              |
-+--------------------------|-------------------------------+
-                  CDP on 127.0.0.1
-        dedicated Chrome profile -> studio.youtube.com
++-------------|-----------------------------|--------------+
+   crates/app/src/webview (wry)        CDP on 127.0.0.1
+   WebView2 / WebKitGTK, DriveYT      dedicated Chrome profile
+   profile -> studio.youtube.com      -> studio.youtube.com
 ```
 
 - **core** has no UI or browser dependencies. `AppService` is the only API the UI uses; it returns view-model friendly data (`viewmodel.rs`). Bulk operations live in `service/bulk.rs`.
 - **StudioDriver trait**: preflight, list/get videos, resumable upload, create video, metadata and thumbnail updates, delete, playlist create/delete/list/add/remove. `MockDriver` implements it for tests and `--mock` runs.
-- **CdpStudioDriver**: connects to a Chrome started with `--remote-debugging-port`, keeps one Studio tab and runs the bridge via `Runtime.evaluate`. All request bodies are built in `payloads.rs` and parsed leniently (serde defaults, unknown fields ignored).
+- **BridgeDriver**: implements `StudioDriver` once, over a `PageEval` (evaluate a bridge expression, read the session channel, send chunk bytes). Logs each backend call (endpoint, status, duration, error text) to the file log.
+- **WebviewStudioDriver** (default live mode, see "WebviewDriver" below).
+- **CdpStudioDriver** (advanced): connects to a Chrome started with `--remote-debugging-port`, keeps one Studio tab and runs the bridge via `Runtime.evaluate`. All request bodies are built in `payloads.rs` and parsed leniently (serde defaults, unknown fields ignored).
 - **In-page bridge** (`window.__driveyt`): wraps `fetch` to `youtubei/v1/*` using `ytcfg`; the page adds cookies and SAPISIDHASH itself. Rust never reads or stores tokens.
 - **app** only holds `.slint` files and glue, so the UI can be redesigned without touching core or studio.
-- A WebView-based driver remains a possible future backend; it is not implemented.
+
+## WebviewDriver
+
+DriveYT does not depend on the user's browser. The default live backend is an embedded webview via `wry` (WebView2 on Windows, WebKitGTK on Linux) with a DriveYT-owned profile: `%APPDATA%/DriveYT/webview-profile` on Windows, `$XDG_DATA_HOME/DriveYT/webview-profile` (or `~/.local/share/...`) on Linux.
+
+- **Split**: `crates/studio/src/webview.rs` is the platform-free driver side (`WebviewPage`, `PageLink`, `Pending`, `FileTokens`, `WebviewPort` trait). `crates/app/src/webview/` owns the wry webviews on the UI thread (`mod.rs` common, `windows.rs`, `linux.rs`).
+- **Call flow**: tokio task -> `WebviewPage::eval` registers a request id and a oneshot in `Pending` -> `UiPort` hands the script to the UI thread with `slint::invoke_from_event_loop` -> `evaluate_script` of the hidden Studio webview runs `wrap_script(id, expr)` (bridge.js + the call) -> the page posts `{id, ok, value|error}` through `window.ipc.postMessage` -> the ipc handler resolves the oneshot. Calls time out (60 s; chunks scale with size, min 120 s). If the page is not loaded the port fails the request at once. A page navigation (`PageLoadEvent::Started`) fails every pending call and forgets the cached channel.
+- **Hidden webview**: Windows: a 1x1 invisible child of the main window (`build_as_child`). Linux: an off-screen GTK popup window, GTK pumped from a Slint timer.
+- **Shared environment**: on Windows every WebView2 (hidden Studio, sign-in window) is built on ONE `ICoreWebView2Environment` (`with_shared_env`); otherwise closing the sign-in window crashes msedgewebview2 and the Studio webview.
+- **Upload bytes**: the page cannot read local files. For each chunk the driver grants a single-use token bound to (path, offset, len) in `FileTokens`, and bridge.js `uploadChunkFrom` fetches `https://driveyt.localhost/file/<token>` (Windows, `with_https_scheme`) or `driveyt://localhost/file/<token>` (Linux) from the async custom protocol handler, then POSTs the bytes to the resumable URL. The token is revoked when the call returns; unknown tokens are 403, out-of-file ranges 416, nothing but granted ranges can be read. If the page cannot fetch the protocol (error marker `DRIVEYT_SOURCE_FAILED`), the driver falls back to inlining the chunk as base64 for the rest of the run. Resumable offsets/query logic is unchanged.
+- **Session**: `window.__driveyt.session()` returns host, `LOGGED_IN`, `CHANNEL_ID`, `DELEGATION_CONTEXT.externalChannelId` and role. Not on studio.youtube.com, not logged in or no channel -> `AuthRequired` (yellow "not signed in"); delegation channel differing from `CHANNEL_ID` -> error.
+- **Sign-in**: when the session is not signed in the app shows "Connect your YouTube account". "Sign in" opens a visible DriveYT window (same profile and environment) on `accounts.google.com/ServiceLogin?service=youtube&continue=https://studio.youtube.com/`. DriveYT never types or submits anything. When that window finishes loading a studio.youtube.com page it is closed, the hidden Studio webview reloads, and the finished load triggers a connection check (green on `LOGGED_IN` + channel). Settings has "Switch account" and "Sign out" (clears the profile's browsing data, then reloads Studio).
+- **Safety**: the first start with a live backend pauses every watched folder once (`Settings.live_guard_done`) and shows "Watched folders were paused. Resume them when you are ready." Local delete stays off unless the user enabled it.
+- **Log**: `%APPDATA%/DriveYT/logs/driveyt.log` (rotated at 5 MB to `driveyt.log.1`): backend calls, webview lifecycle and queue state transitions. Never cookies, tokens, upload URLs or request bodies.
 
 ## Running modes
 
 - `--mock`: 137 fake videos, in-memory store, no network.
-- `--cdp <url>` or `DRIVEYT_CDP=<url>`: Studio mode against a DevTools endpoint (default `http://127.0.0.1:9222`).
+- `--webview`: built-in browser backend (the default live mode in Settings).
+- `--cdp <url>` or `DRIVEYT_CDP=<url>`: advanced Chrome mode against a DevTools endpoint (default `http://127.0.0.1:9222`).
 - No flag: backend and URL from saved settings.
-- Settings has a **Launch Chrome** helper (`crates/studio/src/launch.rs`) that starts Chrome with `--remote-debugging-port`, `--remote-debugging-address=127.0.0.1` and a dedicated `--user-data-dir` (default `<data dir>/chrome-profile`), opening Studio. The user's normal Chrome profile is never driven.
+- Settings picks Mock / Built-in browser / Chrome (CDP, advanced). Saved `backend=studio` from older versions migrates to the built-in browser. The advanced Chrome card has a **Launch Chrome** helper (`crates/studio/src/launch.rs`) that starts Chrome with `--remote-debugging-port`, `--remote-debugging-address=127.0.0.1` and a dedicated `--user-data-dir` (default `<data dir>/chrome-profile`), opening Studio. The user's normal Chrome profile is never driven.
 
 ## Data location
 
-`%APPDATA%\DriveYT` (fallback `$HOME/DriveYT`): `driveyt.db` (SQLite), `thumbnails/`, `chrome-profile/`. Mock mode keeps only settings on disk.
+`%APPDATA%\DriveYT` (fallback `$HOME/DriveYT`): `driveyt.db` (SQLite), `thumbnails/`, `logs/`, `webview-profile/` (Windows), `chrome-profile/` (CDP mode only). Mock mode keeps only settings on disk.
 
 ## 2. Session and auth
 

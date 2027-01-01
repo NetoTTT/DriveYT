@@ -1,11 +1,13 @@
 mod glue;
+mod webview;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use driveyt_core::models::{Video, Visibility};
 use driveyt_core::{AppService, BackendMode, MockDriver, Store, StudioDriver, ThumbnailCache};
-use driveyt_studio::{CdpStudioDriver, HttpThumbnailFetcher};
+use driveyt_studio::webview::file_base_url;
+use driveyt_studio::{CdpStudioDriver, HttpThumbnailFetcher, PageLink, WebviewStudioDriver};
 
 slint::include_modules!();
 
@@ -15,13 +17,14 @@ mod chrome;
 fn backend_override() -> Option<(BackendMode, Option<String>)> {
     let mut args = std::env::args().skip(1);
     let mut out = match std::env::var("DRIVEYT_CDP") {
-        Ok(url) if !url.is_empty() => Some((BackendMode::Studio, Some(url))),
+        Ok(url) if !url.is_empty() => Some((BackendMode::Cdp, Some(url))),
         _ => None,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
             "--mock" => out = Some((BackendMode::Mock, None)),
-            "--cdp" => out = Some((BackendMode::Studio, args.next())),
+            "--cdp" => out = Some((BackendMode::Cdp, args.next())),
+            "--webview" => out = Some((BackendMode::Webview, None)),
             _ => {}
         }
     }
@@ -63,13 +66,24 @@ fn data_dir() -> PathBuf {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = data_dir();
+    let log_path = dir.join("logs").join("driveyt.log");
+    driveyt_core::log::init(&log_path);
     let disk = Store::open(dir.join("driveyt.db"))?;
     let settings = disk.load_settings()?;
     let (mode, url) = match backend_override() {
         Some((m, u)) => (m, u.unwrap_or_else(|| settings.debug_url.clone())),
         None => (settings.backend, settings.debug_url.clone()),
     };
+    driveyt_core::log::write(
+        "app",
+        &format!(
+            "start v{} backend={}",
+            env!("CARGO_PKG_VERSION"),
+            mode.as_str()
+        ),
+    );
     let config = settings.queue_config();
+    let link = Arc::new(PageLink::default());
     let (service, label) = match mode {
         BackendMode::Mock => {
             let svc =
@@ -77,7 +91,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .with_settings_store(Arc::new(Mutex::new(disk)));
             (svc, "Mock driver (no YouTube access)".to_string())
         }
-        BackendMode::Studio => {
+        BackendMode::Webview => {
+            let driver: Arc<dyn StudioDriver> = Arc::new(
+                WebviewStudioDriver::webview(
+                    Arc::new(webview::UiPort),
+                    link.clone(),
+                    file_base_url(),
+                )
+                .with_chunk_size(settings.chunk_size),
+            );
+            let svc = AppService::with_config(driver, disk, config)?;
+            (svc, "YouTube Studio in the built-in browser".to_string())
+        }
+        BackendMode::Cdp => {
             let driver: Arc<dyn StudioDriver> =
                 Arc::new(CdpStudioDriver::new(url.clone()).with_chunk_size(settings.chunk_size));
             let svc = AppService::with_config(driver, disk, config)?;
@@ -86,7 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let thumbs_dir = match mode {
         BackendMode::Mock => std::env::temp_dir().join("driveyt-mock-thumbnails"),
-        BackendMode::Studio => dir.join("thumbnails"),
+        _ => dir.join("thumbnails"),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -97,9 +123,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let info = glue::AppInfo {
         label,
         default_profile_dir: dir.join("chrome-profile"),
+        mode,
+        log_path,
     };
     glue::wire(&window, service, runtime.handle().clone(), info);
     chrome::wire(&window);
+    if mode == BackendMode::Webview {
+        webview::start(
+            &window,
+            link,
+            webview::profile_dir(&dir),
+            Box::new(glue::on_studio_ready),
+        );
+    }
     window.run()?;
     Ok(())
 }

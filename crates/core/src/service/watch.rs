@@ -492,6 +492,32 @@ impl AppService {
         Ok(())
     }
 
+    /// On the first start with a live backend, pauses every watched folder so nothing
+    /// uploads to the real channel unexpectedly. Returns how many were paused; runs once.
+    pub fn pause_watches_for_live_backend(&self) -> CoreResult<usize> {
+        if !self.driver.is_live() {
+            return Ok(0);
+        }
+        let mut settings = self.settings()?;
+        if settings.live_guard_done {
+            return Ok(0);
+        }
+        let mut paused = 0;
+        for w in self.watched_folders()? {
+            if !w.paused {
+                self.set_watch_paused(w.id, true)?;
+                paused += 1;
+            }
+        }
+        settings.live_guard_done = true;
+        self.save_settings(&settings)?;
+        crate::log::write(
+            "watch",
+            &format!("live guard paused {paused} watched folders"),
+        );
+        Ok(paused)
+    }
+
     /// Answers the large-batch notice: `upload_all` enqueues the batch on the next scans,
     /// otherwise the watch stays paused and nothing is enqueued.
     pub fn confirm_watch_batch(&self, id: WatchId, upload_all: bool) -> CoreResult<()> {
@@ -886,6 +912,35 @@ mod tests {
             title_from_filename: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn live_backend_pauses_watches_once() {
+        let mock = super::super::tests::env_with(vec![], "watch-guard-mock");
+        let root = mock.dir.join("A");
+        std::fs::create_dir_all(&root).unwrap();
+        mock.svc.add_watched_folder(&root, opts()).unwrap();
+        assert_eq!(mock.svc.pause_watches_for_live_backend().unwrap(), 0);
+        assert!(!mock.svc.watched_folders().unwrap()[0].paused);
+
+        let mut d = crate::driver::MockDriver::default();
+        d.live = true;
+        let env = super::super::tests::env_with_driver(d, "watch-guard");
+        for name in ["A", "B", "C"] {
+            let p = env.dir.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            env.svc.add_watched_folder(&p, opts()).unwrap();
+        }
+        let first = env.svc.watched_folders().unwrap()[0].id;
+        env.svc.set_watch_paused(first, true).unwrap();
+        assert_eq!(env.svc.pause_watches_for_live_backend().unwrap(), 2);
+        assert!(env.svc.watched_folders().unwrap().iter().all(|w| w.paused));
+        assert!(env.svc.settings().unwrap().live_guard_done);
+
+        let id = env.svc.watched_folders().unwrap()[1].id;
+        env.svc.set_watch_paused(id, false).unwrap();
+        assert_eq!(env.svc.pause_watches_for_live_backend().unwrap(), 0);
+        assert!(!env.svc.watched_folders().unwrap()[1].paused);
     }
 
     #[test]

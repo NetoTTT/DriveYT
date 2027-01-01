@@ -15,23 +15,46 @@ fn chunk_ok(size: u64) -> bool {
 pub enum BackendMode {
     #[default]
     Mock,
-    Studio,
+    /// Embedded webview with a DriveYT-owned profile.
+    Webview,
+    /// The user's own Chrome over the DevTools protocol (advanced).
+    Cdp,
 }
 
 impl BackendMode {
+    pub const ALL: [Self; 3] = [Self::Mock, Self::Webview, Self::Cdp];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Mock => "mock",
-            Self::Studio => "studio",
+            Self::Webview => "webview",
+            Self::Cdp => "cdp",
         }
     }
 
+    /// "studio" is the pre-webview name of the live mode and migrates to the webview.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "mock" => Some(Self::Mock),
-            "studio" | "cdp" => Some(Self::Studio),
+            "webview" | "studio" => Some(Self::Webview),
+            "cdp" => Some(Self::Cdp),
             _ => None,
         }
+    }
+
+    pub fn is_live(self) -> bool {
+        self != Self::Mock
+    }
+
+    pub fn index(self) -> i32 {
+        Self::ALL.iter().position(|m| *m == self).unwrap_or(0) as i32
+    }
+
+    pub fn from_index(i: i32) -> Self {
+        Self::ALL
+            .get(usize::try_from(i).unwrap_or(0))
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -57,6 +80,8 @@ pub struct Settings {
     pub watch_confirm_threshold: u32,
     /// Uploads per day assumed for the time estimate of a large batch.
     pub daily_upload_allowance: u32,
+    /// Set once watched folders were paused on the first start with a live backend.
+    pub live_guard_done: bool,
 }
 
 impl Default for Settings {
@@ -78,6 +103,7 @@ impl Default for Settings {
             default_folder_id: None,
             watch_confirm_threshold: 50,
             daily_upload_allowance: 15,
+            live_guard_done: false,
         }
     }
 }
@@ -168,6 +194,7 @@ impl Settings {
                 "daily_upload_allowance",
                 self.daily_upload_allowance.to_string(),
             ),
+            ("live_guard_done", self.live_guard_done.to_string()),
         ]
     }
 
@@ -212,6 +239,7 @@ impl Settings {
                 "daily_upload_allowance" => {
                     s.daily_upload_allowance = v.parse().unwrap_or(s.daily_upload_allowance)
                 }
+                "live_guard_done" => s.live_guard_done = v.parse().unwrap_or(false),
                 _ => {}
             }
         }
@@ -248,6 +276,7 @@ pub enum ConnectionStatus {
         channel_id: String,
     },
     NotSignedIn,
+    /// The backend (webview or Chrome) could not be reached.
     ChromeUnreachable(String),
 }
 
@@ -264,8 +293,8 @@ impl ConnectionStatus {
         match self {
             Self::Offline => "Mock backend (offline)".into(),
             Self::Connected { channel_id } => format!("Connected to channel {channel_id}"),
-            Self::NotSignedIn => "Chrome reachable, but not signed in to YouTube Studio".into(),
-            Self::ChromeUnreachable(e) => format!("Chrome not reachable: {e}"),
+            Self::NotSignedIn => "Not signed in to YouTube Studio".into(),
+            Self::ChromeUnreachable(e) => format!("YouTube Studio not reachable: {e}"),
         }
     }
 }
@@ -277,7 +306,7 @@ mod tests {
     #[test]
     fn roundtrip_pairs() {
         let s = Settings {
-            backend: BackendMode::Studio,
+            backend: BackendMode::Cdp,
             debug_url: "http://127.0.0.1:9333".into(),
             max_concurrent: 3,
             chunk_size: 8 * 1024 * 1024,
@@ -292,10 +321,30 @@ mod tests {
             default_folder_id: Some(7),
             watch_confirm_threshold: 80,
             daily_upload_allowance: 20,
+            live_guard_done: true,
         };
         let pairs = s.to_pairs();
         let back = Settings::from_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str())));
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn backend_migration() {
+        let old = Settings::from_pairs([("backend", "studio")]);
+        assert_eq!(old.backend, BackendMode::Webview);
+        assert!(!old.live_guard_done);
+        assert_eq!(
+            Settings::from_pairs([("backend", "cdp")]).backend,
+            BackendMode::Cdp
+        );
+        assert_eq!(Settings::default().backend, BackendMode::Mock);
+        for m in BackendMode::ALL {
+            assert_eq!(BackendMode::parse(m.as_str()), Some(m));
+            assert_eq!(BackendMode::from_index(m.index()), m);
+        }
+        assert_eq!(BackendMode::from_index(-1), BackendMode::Mock);
+        assert_eq!(BackendMode::from_index(9), BackendMode::Mock);
+        assert!(!BackendMode::Mock.is_live() && BackendMode::Webview.is_live());
     }
 
     #[test]

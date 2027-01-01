@@ -326,7 +326,29 @@ impl UploadQueue {
     }
 
     fn save(&self, job: &mut UploadJob) -> CoreResult<()> {
-        *job = self.with_store(|s| s.update_job(job))?;
+        let (old, new) = self.with_store(|s| {
+            let old = s.get_job(job.id).ok().map(|j| j.state);
+            Ok((old, s.update_job(job)?))
+        })?;
+        if old != Some(new.state) {
+            crate::log::write(
+                "queue",
+                &format!(
+                    "job={} {:?} -> {:?} offset={}/{:?} attempts={}{}",
+                    new.id,
+                    old,
+                    new.state,
+                    new.upload_offset,
+                    new.file_size,
+                    new.attempts,
+                    new.error
+                        .as_deref()
+                        .map(|e| format!(" error={e}"))
+                        .unwrap_or_default()
+                ),
+            );
+        }
+        *job = new;
         Ok(())
     }
 

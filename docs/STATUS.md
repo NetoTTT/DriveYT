@@ -21,14 +21,16 @@ DriveYT is a native desktop wrapper of YouTube Studio that makes a channel feel 
 - Upload limit notice: `QueueSnapshot.upload_limit` (resume time, local cap vs YouTube). The limiter counts uploads per UTC day, so both the local cap and a YouTube-reported block resume at the next UTC midnight (or a later retry time on blocked jobs). YouTube's real reset window is unknown; this is an estimate.
 - `AppService` facade: video list and refresh, folders and counts, Unfiled view, breadcrumbs, playlist mirroring (link/unlink/resync), bulk ops, metadata and thumbnail edits, enqueue with job editing, queue snapshot and control, settings, connection polling, events.
 
-### crates/studio (CDP driver)
-- `CdpStudioDriver` over chromiumoxide, connecting to Chrome on a debug port (default `http://127.0.0.1:9222`).
+### crates/studio (Studio drivers)
+- `BridgeDriver<P: PageEval>`: one `StudioDriver` implementation over a page evaluator, with per-call file logging.
+- `WebviewStudioDriver` (default live backend): request-id correlation over `window.ipc`, timeouts, single-use file tokens served through the `driveyt` custom protocol, inline base64 fallback. Webview host in `crates/app/src/webview/` (wry; WebView2 shared environment on Windows, WebKitGTK on Linux).
+- `CdpStudioDriver` (advanced) over chromiumoxide, connecting to Chrome on a debug port (default `http://127.0.0.1:9222`).
 - In-page bridge `window.__driveyt` (`bridge.js`): youtubei/v1 calls with SAPISIDHASH auth, resumable upload start/query/chunk.
 - `payloads.rs`: all endpoint names and bodies, lenient parsing, error mapping to `CoreError`.
 - `launch.rs`: Chrome command line with a dedicated DriveYT profile. `thumbs.rs`: allowlisted thumbnail fetcher.
 
 ### crates/app (Slint, thin)
-- Pages: sidebar (folder tree, Unfiled, breadcrumb, playlist link), video list (paging, search, filters, sort, checkboxes, thumbnails), details editor, upload queue (progress, inline job editor, pause banner, OS file drop), settings (connection, Chrome launch).
+- Pages: sidebar (folder tree, Unfiled, breadcrumb, playlist link), video list (paging, search, filters, sort, checkboxes, thumbnails), details editor, upload queue (progress, inline job editor, pause banner, OS file drop), settings (backend selector, connection, sign in / switch account / sign out, log path, advanced Chrome card), "Connect your YouTube account" screen, watched-folder pause notice.
 - Components: selection bar (N selected, Edit, Delete, Clear), bulk edit dialog (visibility, audience, add to folder, progress x / N, per-video failures), job editor. Drag video rows and folders onto sidebar folders.
 - Glue only in `glue.rs`; decisions live in `core::viewmodel`.
 
@@ -38,7 +40,8 @@ All cargo commands use `CARGO_TARGET_DIR=E:/driveyt-target`.
 
 - Mock mode (default, in-memory data, 137 sample videos):
   `cargo run -p driveyt-app -- --mock`
-- CDP mode: start Chrome with remote debugging (Settings page "Launch Chrome (DriveYT profile)" or the printed command), sign in to Studio, then
+- Built-in browser mode: `cargo run -p driveyt-app -- --webview` (or pick it in Settings), then "Sign in" in the app.
+- CDP mode (advanced): start Chrome with remote debugging (Settings page "Launch Chrome (DriveYT profile)" or the printed command), sign in to Studio, then
   `cargo run -p driveyt-app -- --cdp [http://127.0.0.1:9222]` or set `DRIVEYT_CDP`. Data lives in `%APPDATA%/DriveYT`.
 - Tests: `cargo test --workspace`.
 
@@ -49,6 +52,7 @@ All cargo commands use `CARGO_TARGET_DIR=E:/driveyt-target`.
 
 ## Untested against the real Studio (needs a consented live test)
 Use a throwaway video and only with the user's explicit consent:
+0. Built-in browser: hidden WebView2 loads Studio, sign-in window flow (Google sign-in inside WebView2/WebKitGTK), window closes on reaching Studio, session goes green; Switch account / Sign out; closing the sign-in window does not crash the hidden webview; the `driveyt` file protocol is fetchable from studio.youtube.com (CORS / mixed content; on WebKitGTK the scheme is not CORS-registered so the inline fallback is expected); chunk uploads end to end.
 1. Connect to Chrome and detect the signed-in channel.
 2. List videos and read processing fields from `list_creator_videos`/`get_creator_videos`.
 3. Resumable upload start/query/chunk headers and `upload/createvideo` body.

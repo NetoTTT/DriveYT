@@ -1094,7 +1094,7 @@ mod settings_tests {
             let mut st = Store::open(&path).unwrap();
             assert_eq!(st.load_settings().unwrap(), Settings::default());
             let s = Settings {
-                backend: BackendMode::Studio,
+                backend: BackendMode::Webview,
                 max_concurrent: 5,
                 ..Default::default()
             };
@@ -1107,7 +1107,7 @@ mod settings_tests {
         }
         let st = Store::open(&path).unwrap();
         let s = st.load_settings().unwrap();
-        assert_eq!(s.backend, BackendMode::Studio);
+        assert_eq!(s.backend, BackendMode::Webview);
         assert_eq!(s.max_concurrent, 5);
         assert_eq!(s.default_visibility, crate::models::Visibility::Unlisted);
         assert!(s.default_title_from_filename);

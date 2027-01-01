@@ -13,9 +13,12 @@ export component ConnectionStatusView inherits Card {
     title: "Connection";
     in property <ConnectionInfo> connection;
     in property <string> active-mode;
-    in property <string> launch-preview;
+    in property <int> backend-mode;
+    in property <string> log-path;
     callback check-connection();
-    callback launch-chrome();
+    callback sign-in();
+    callback sign-out();
+    callback switch-account();
 
     MonoLabel { text: "MODE  " + root.active-mode; }
     HorizontalLayout {
@@ -36,9 +39,11 @@ export component ConnectionStatusView inherits Card {
         spacing: Theme.gap;
         alignment: start;
         Button { text: "Check connection"; clicked => { root.check-connection(); } }
-        Button { text: "Launch Chrome"; clicked => { root.launch-chrome(); } }
+        if root.backend-mode == 1 && root.connection.state != 1: Button { text: "Sign in"; primary: true; clicked => { root.sign-in(); } }
+        if root.backend-mode == 1 && root.connection.state == 1: Button { text: "Switch account"; clicked => { root.switch-account(); } }
+        if root.backend-mode == 1: Button { text: "Sign out"; clicked => { root.sign-out(); } }
     }
-    MonoLabel { text: root.launch-preview; wrap: word-wrap; }
+    if root.log-path != "": MonoLabel { text: "LOG  " + root.log-path; wrap: word-wrap; }
 }
 
 export component SettingsPage inherits VerticalLayout {
@@ -47,6 +52,11 @@ export component SettingsPage inherits VerticalLayout {
     in property <string> active-mode;
     in property <string> launch-preview;
     in property <[string]> folder-names;
+    in property <int> backend-mode;
+    in property <string> log-path;
+    callback sign-in <=> conn.sign-in;
+    callback sign-out <=> conn.sign-out;
+    callback switch-account <=> conn.switch-account;
     callback save(SettingsData);
     callback check-connection <=> conn.check-connection;
     callback launch-chrome(SettingsData);
@@ -82,19 +92,29 @@ export component SettingsPage inherits VerticalLayout {
             conn := ConnectionStatusView {
                 connection: root.connection;
                 active-mode: root.active-mode;
-                launch-preview: root.launch-preview;
-                launch-chrome => { root.launch-chrome(root.current()); }
+                backend-mode: root.backend-mode;
+                log-path: root.log-path;
             }
             Card {
                 title: "Settings";
-                Field { label: "Start mode"; backend := SegmentedPicker { model: ["Mock (offline)", "YouTube Studio via Chrome"]; current-index: root.settings.backend-index; } Rectangle { } }
-                Field { label: "Chrome debug URL"; url := TextField { text: root.settings.debug-url; mono: true; } }
-                Field { label: "Chrome executable"; chrome := TextField { text: root.settings.chrome-path; placeholder-text: "auto"; mono: true; } }
-                Field { label: "Chrome profile dir"; prof := TextField { text: root.settings.profile-dir; mono: true; } }
+                Field { label: "Backend"; backend := SegmentedPicker { model: ["Mock (offline)", "Built-in browser", "Chrome (CDP, advanced)"]; current-index: root.settings.backend-index; } Rectangle { } }
                 Field { label: "Max concurrent uploads"; conc := TextField { text: root.settings.max-concurrent; mono: true; } }
                 Field { label: "Chunk size (MiB)"; chunk := TextField { text: root.settings.chunk-mib; mono: true; } }
                 Field { label: "Grace before local delete (h)"; grace := TextField { text: root.settings.grace-hours; mono: true; } }
                 bin := Check { text: "Move deleted local files to the recycle bin"; checked: root.settings.recycle-bin; }
+            }
+            Card {
+                title: "Advanced: Chrome over CDP";
+                tab-color: Theme.paper-2;
+                Text { text: "Only used when the backend is \"Chrome (CDP, advanced)\": DriveYT then drives a separate Chrome with remote debugging instead of its built-in browser."; color: Theme.ink-2; font-size: Theme.font-sm; wrap: word-wrap; }
+                Field { label: "Chrome debug URL"; url := TextField { text: root.settings.debug-url; mono: true; } }
+                Field { label: "Chrome executable"; chrome := TextField { text: root.settings.chrome-path; placeholder-text: "auto"; mono: true; } }
+                Field { label: "Chrome profile dir"; prof := TextField { text: root.settings.profile-dir; mono: true; } }
+                HorizontalLayout {
+                    alignment: start;
+                    Button { text: "Launch Chrome"; clicked => { root.launch-chrome(root.current()); } }
+                }
+                MonoLabel { text: root.launch-preview; wrap: word-wrap; }
             }
             Rectangle { vertical-stretch: 1; }
         }

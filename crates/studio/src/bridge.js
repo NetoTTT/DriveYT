@@ -1,5 +1,5 @@
 (() => {
-  if (window.__driveyt && window.__driveyt.version === 1) return;
+  if (window.__driveyt && window.__driveyt.version === 2) return;
 
   const cfg = (key) => (window.ytcfg && window.ytcfg.get ? window.ytcfg.get(key) : undefined);
 
@@ -60,11 +60,17 @@
     return { status: res.status, body: text };
   };
 
-  const session = () => ({
-    loggedIn: !!cfg('LOGGED_IN'),
-    channelId: cfg('CHANNEL_ID') || null,
-    hasApiKey: !!cfg('INNERTUBE_API_KEY'),
-  });
+  const session = () => {
+    const d = cfg('DELEGATION_CONTEXT') || {};
+    return {
+      host: location.host,
+      loggedIn: !!cfg('LOGGED_IN'),
+      channelId: cfg('CHANNEL_ID') || null,
+      delegationChannelId: d.externalChannelId || null,
+      role: (d.roleType && d.roleType.channelRoleType) || null,
+      hasApiKey: !!cfg('INNERTUBE_API_KEY'),
+    };
+  };
 
   const uploadStart = async (frontendUploadId, size) => {
     const res = await fetch('https://upload.youtube.com/upload/studio', {
@@ -100,6 +106,10 @@
     const bin = atob(base64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return sendChunk(url, offset, bytes, finalize);
+  };
+
+  const sendChunk = async (url, offset, body, finalize) => {
     const res = await fetch(url, {
       method: 'POST',
       credentials: 'include',
@@ -107,7 +117,7 @@
         'X-Goog-Upload-Command': finalize ? 'upload, finalize' : 'upload',
         'X-Goog-Upload-Offset': String(offset),
       },
-      body: bytes,
+      body,
     });
     return {
       status: res.status,
@@ -117,5 +127,17 @@
     };
   };
 
-  window.__driveyt = { version: 1, call, session, uploadStart, uploadQuery, uploadChunk };
+  const uploadChunkFrom = async (url, offset, source, finalize) => {
+    let bytes;
+    try {
+      const src = await fetch(source);
+      if (!src.ok) throw new Error('http ' + src.status);
+      bytes = await src.arrayBuffer();
+    } catch (e) {
+      throw new Error('DRIVEYT_SOURCE_FAILED ' + String((e && e.message) || e));
+    }
+    return sendChunk(url, offset, bytes, finalize);
+  };
+
+  window.__driveyt = { version: 2, call, session, uploadStart, uploadQuery, uploadChunk, uploadChunkFrom };
 })();
