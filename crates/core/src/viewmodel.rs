@@ -1,8 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use crate::folders::FolderNode;
 use crate::models::{UploadState, Visibility};
-use crate::service::{BulkEdit, BulkReport, JobRow, UploadLimit, WatchFileRow, WatchFileStatus};
+use crate::service::{
+    BulkEdit, BulkReport, JobRow, UploadLimit, WatchCounts, WatchFileRow, WatchFileStatus,
+};
 use crate::store::VideoSort;
 
 pub const VISIBILITIES: [Visibility; 3] = [
@@ -313,9 +316,46 @@ pub fn watch_file_status(row: &WatchFileRow) -> (&'static str, i32) {
             Some(s) => job_status(s),
             None => ("Queued", 0),
         },
-        WatchFileStatus::UploadedOnDisk => ("Uploaded", 2),
-        WatchFileStatus::UploadedRemoved => ("Uploaded, removed", 2),
+        WatchFileStatus::UploadedOnDisk => ("Uploaded · on disk", 2),
+        WatchFileStatus::UploadedRemoved => ("Uploaded · removed", 2),
     }
+}
+
+pub fn watch_counts_text(c: &WatchCounts) -> String {
+    let mut parts = vec![format!(
+        "{} video{}",
+        c.total,
+        if c.total == 1 { "" } else { "s" }
+    )];
+    if c.uploaded > 0 {
+        parts.push(format!("{} uploaded", c.uploaded));
+    }
+    if c.uploading > 0 {
+        parts.push(format!("{} uploading", c.uploading));
+    }
+    if c.waiting > 0 {
+        parts.push(format!("{} waiting", c.waiting));
+    }
+    parts.join(" · ")
+}
+
+/// Parent choices for a watch's DriveYT folder: "Top level" first, then every folder
+/// except the watch's own folder and its descendants, labelled with the full path.
+pub fn watch_parent_choices(tree: &[FolderNode], own: Option<i64>) -> Vec<(Option<i64>, String)> {
+    let mut excluded = std::collections::HashSet::new();
+    if let Some(o) = own {
+        excluded.insert(o);
+    }
+    let mut out = vec![(None, "Top level".to_string())];
+    for n in tree {
+        if n.parent.is_some_and(|p| excluded.contains(&p)) {
+            excluded.insert(n.id);
+        }
+        if !excluded.contains(&n.id) {
+            out.push((Some(n.id), n.path.replace('/', " / ")));
+        }
+    }
+    out
 }
 
 pub fn watch_file_matches(row: &WatchFileRow, filter: i32) -> bool {
@@ -631,5 +671,42 @@ mod tests {
         assert_eq!(folder_drop_parent(3, -2), None);
         assert_eq!(folder_label("A", 2, 2), "A (2)");
         assert_eq!(folder_label("A", 0, 3), "A (0/3)");
+    }
+
+    #[test]
+    fn watch_parent_choices_exclude_own_subtree() {
+        let node = |id: i64, parent: Option<i64>, path: &str| FolderNode {
+            id,
+            parent,
+            name: path.rsplit('/').next().unwrap().into(),
+            depth: path.matches('/').count() as u32,
+            path: path.into(),
+            has_children: false,
+            playlist_id: None,
+            video_count: 0,
+            total_count: 0,
+        };
+        let tree = vec![
+            node(1, None, "Overwolf"),
+            node(2, Some(1), "Overwolf/Deadlock Labs"),
+            node(3, Some(2), "Overwolf/Deadlock Labs/x"),
+            node(4, None, "Deadlock Labs"),
+        ];
+        let c = watch_parent_choices(&tree, Some(2));
+        let labels: Vec<_> = c.iter().map(|x| x.1.as_str()).collect();
+        assert_eq!(labels, ["Top level", "Overwolf", "Deadlock Labs"]);
+        assert_eq!(
+            watch_parent_choices(&tree, None)[2].1,
+            "Overwolf / Deadlock Labs"
+        );
+        assert_eq!(
+            watch_counts_text(&WatchCounts {
+                total: 6,
+                waiting: 4,
+                uploading: 0,
+                uploaded: 2
+            }),
+            "6 videos · 2 uploaded · 4 waiting"
+        );
     }
 }

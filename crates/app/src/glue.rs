@@ -20,7 +20,7 @@ use driveyt_studio::{ChromeLaunch, find_chrome};
 
 use crate::{
     ConnectionInfo, CrumbItem, FolderItem, JobItem, MainWindow, SettingsData, VideoDetails,
-    VideoItem, WatchFileItem, WatchItem,
+    VideoItem, WatchCrumb, WatchDirItem, WatchFileItem, WatchItem,
 };
 
 pub struct AppInfo {
@@ -141,6 +141,8 @@ struct UiState {
     edit_from_selection: bool,
     watch_ids: Vec<i64>,
     watch_filter: i32,
+    watch_dir: String,
+    folder_tree: Vec<driveyt_core::FolderNode>,
 }
 
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -285,6 +287,7 @@ impl Ctx {
                 let mut s = self.state.borrow_mut();
                 s.folder_ids = tree.iter().map(|n| n.id).collect();
                 s.folder_names = tree.iter().map(|n| n.name.clone()).collect();
+                s.folder_tree = tree.clone();
             }
             let names: Vec<SharedString> = tree
                 .iter()
@@ -598,16 +601,17 @@ impl Ctx {
         let Some(watches) = self.report(self.service.watched_folders()) else {
             return;
         };
-        let folder_ids = self.state.borrow().folder_ids.clone();
+        let tree = self.state.borrow().folder_tree.clone();
         let mut items = Vec::new();
-        let mut files_of_current = Vec::new();
-        let tab = w.get_uploads_tab();
-        if tab as usize > watches.len() {
+        let mut view = None;
+        if w.get_uploads_tab() as usize > watches.len() {
             w.set_uploads_tab(0);
         }
+        let tab = w.get_uploads_tab();
         let filter = self.state.borrow().watch_filter;
         for (i, wf) in watches.iter().enumerate() {
-            let files = if i as i32 + 1 == w.get_uploads_tab() {
+            let current = i as i32 + 1 == tab;
+            let files = if current {
                 self.service.watched_files(wf.id).unwrap_or_default()
             } else {
                 Vec::new()
@@ -620,20 +624,62 @@ impl Ctx {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| wf.path.clone());
+            let choices = vm::watch_parent_choices(&tree, wf.folder_id);
+            let parent_index = choices
+                .iter()
+                .position(|c| c.0 == wf.options.parent_folder_id)
+                .unwrap_or(0) as i32;
+            let warning = if current {
+                self.service
+                    .watch_overlap_warning(wf.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             items.push(WatchItem {
                 id: wf.id as i32,
-                name: name.into(),
+                name: name.clone().into(),
                 path: wf.path.clone().into(),
                 paused: wf.paused,
                 visibility_index: visibility_index(wf.options.visibility),
                 made_for_kids: wf.options.made_for_kids,
                 title_from_filename: wf.options.title_from_filename,
                 delete_local: wf.options.delete_local_after,
-                parent_index: vm::job_folder_index(&folder_ids, wf.options.parent_folder_id),
+                parent_index,
+                parent_names: model(choices.into_iter().map(|c| c.1.into()).collect()),
                 count_text: format!("{} files, {waiting} waiting", files.len()).into(),
+                warning: warning.into(),
             });
-            if i as i32 + 1 == w.get_uploads_tab() {
-                files_of_current = files
+            if current {
+                let dir = self.state.borrow().watch_dir.clone();
+                view = Some(driveyt_core::watch_dir_view(&name, &files, &dir));
+            }
+        }
+        let (crumbs, dirs, files) = match view {
+            Some(v) => {
+                self.state.borrow_mut().watch_dir =
+                    v.crumbs.last().map(|c| c.1.clone()).unwrap_or_default();
+                let crumbs = v
+                    .crumbs
+                    .into_iter()
+                    .map(|(name, rel)| WatchCrumb {
+                        name: name.into(),
+                        rel: rel.into(),
+                    })
+                    .collect();
+                let dirs = v
+                    .dirs
+                    .into_iter()
+                    .map(|d| WatchDirItem {
+                        counts_text: vm::watch_counts_text(&d.counts).into(),
+                        name: d.name.into(),
+                        rel: d.rel_path.into(),
+                    })
+                    .collect();
+                let files = v
+                    .files
                     .into_iter()
                     .filter(|f| vm::watch_file_matches(f, filter))
                     .map(|f| {
@@ -644,14 +690,20 @@ impl Ctx {
                             size_text: vm::size_text(Some(f.size)).into(),
                             status_text: text.into(),
                             status_tone: tone,
+                            title: f.title.into(),
+                            video_id: f.video_id.unwrap_or_default().into(),
                         }
                     })
                     .collect();
+                (crumbs, dirs, files)
             }
-        }
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
         self.state.borrow_mut().watch_ids = watches.iter().map(|w| w.id).collect();
         w.set_watches(model(items));
-        w.set_watch_files(model(files_of_current));
+        w.set_watch_crumbs(model(crumbs));
+        w.set_watch_dirs(model(dirs));
+        w.set_watch_files(model(files));
     }
 
     fn add_watches(&self, dirs: Vec<PathBuf>) {
@@ -1235,7 +1287,18 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
         let dirs = rfd::FileDialog::new().pick_folders().unwrap_or_default();
         with_ctx(|c| c.add_watches(dirs));
     });
-    window.on_uploads_tab_changed(|_| with_ctx(|c| c.load_watches()));
+    window.on_uploads_tab_changed(|_| {
+        with_ctx(|c| {
+            c.state.borrow_mut().watch_dir.clear();
+            c.load_watches();
+        })
+    });
+    window.on_watch_open_dir(|rel| {
+        with_ctx(|c| {
+            c.state.borrow_mut().watch_dir = rel.to_string();
+            c.load_watches();
+        })
+    });
     window.on_watch_filter_changed(|i| {
         with_ctx(|c| {
             c.state.borrow_mut().watch_filter = i;
@@ -1244,7 +1307,15 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
     });
     window.on_save_watch(|id, vis, kids, tff, del, parent| {
         with_ctx(|c| {
-            let parent_folder_id = vm::job_folder_at(&c.state.borrow().folder_ids, parent);
+            let own = c
+                .service
+                .watched_folders()
+                .ok()
+                .and_then(|ws| ws.into_iter().find(|w| w.id == c.watch_id(id)))
+                .and_then(|w| w.folder_id);
+            let parent_folder_id = vm::watch_parent_choices(&c.state.borrow().folder_tree, own)
+                .get(parent.max(0) as usize)
+                .and_then(|c| c.0);
             let opts = WatchOptions {
                 visibility: visibility_at(vis),
                 made_for_kids: kids,

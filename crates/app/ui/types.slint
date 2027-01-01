@@ -90,7 +90,20 @@ export struct WatchItem {
     title-from-filename: bool,
     delete-local: bool,
     parent-index: int,
+    parent-names: [string],
     count-text: string,
+    warning: string,
+}
+
+export struct WatchCrumb {
+    name: string,
+    rel: string,
+}
+
+export struct WatchDirItem {
+    name: string,
+    rel: string,
+    counts-text: string,
 }
 
 export struct WatchFileItem {
@@ -99,4 +112,6 @@ export struct WatchFileItem {
     size-text: string,
     status-text: string,
     status-tone: int,
+    title: string,
+    video-id: string,
 }

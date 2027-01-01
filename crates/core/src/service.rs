@@ -21,7 +21,9 @@ use crate::thumbnails::{ThumbnailCache, load_thumbnail};
 mod bulk;
 mod watch;
 pub use bulk::{BulkEdit, BulkItemResult, BulkReport};
-pub use watch::{WatchFileRow, WatchFileStatus};
+pub use watch::{
+    WatchCounts, WatchDirEntry, WatchDirView, WatchFileRow, WatchFileStatus, watch_dir_view,
+};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "avi", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "3gp", "ts", "mts",

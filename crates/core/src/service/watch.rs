@@ -27,11 +27,136 @@ pub struct WatchFileRow {
     pub job_state: Option<UploadState>,
     pub job_id: Option<JobId>,
     pub on_disk: bool,
+    pub video_id: Option<String>,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WatchCounts {
+    pub total: usize,
+    pub waiting: usize,
+    pub uploading: usize,
+    pub uploaded: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchDirEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub counts: WatchCounts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchDirView {
+    /// Root first; each crumb is (name, relative path).
+    pub crumbs: Vec<(String, String)>,
+    pub dirs: Vec<WatchDirEntry>,
+    pub files: Vec<WatchFileRow>,
+}
+
+fn count(c: &mut WatchCounts, r: &WatchFileRow) {
+    c.total += 1;
+    match r.status {
+        WatchFileStatus::Waiting => c.waiting += 1,
+        WatchFileStatus::Uploading => c.uploading += 1,
+        _ => c.uploaded += 1,
+    }
+}
+
+/// One directory level of a watched folder; an unknown `dir` falls back to its nearest known ancestor.
+pub fn watch_dir_view(root_name: &str, rows: &[WatchFileRow], dir: &str) -> WatchDirView {
+    let mut dir = dir.trim_matches('/').to_string();
+    let inside = |d: &str, r: &WatchFileRow| {
+        d.is_empty() || r.subfolder == d || r.subfolder.starts_with(&format!("{d}/"))
+    };
+    while !dir.is_empty() && !rows.iter().any(|r| inside(&dir, r)) {
+        dir = split_rel(&dir).0.to_string();
+    }
+    let mut crumbs = vec![(root_name.to_string(), String::new())];
+    let mut acc = String::new();
+    for part in dir.split('/').filter(|p| !p.is_empty()) {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(part);
+        crumbs.push((part.to_string(), acc.clone()));
+    }
+    let mut dirs: Vec<WatchDirEntry> = Vec::new();
+    let mut files = Vec::new();
+    for r in rows.iter().filter(|r| inside(&dir, r)) {
+        if r.subfolder == dir {
+            files.push(r.clone());
+            continue;
+        }
+        let rest = if dir.is_empty() {
+            r.subfolder.as_str()
+        } else {
+            &r.subfolder[dir.len() + 1..]
+        };
+        let name = rest.split('/').next().unwrap_or(rest);
+        let rel = if dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir}/{name}")
+        };
+        let i = match dirs.iter().position(|d| d.rel_path == rel) {
+            Some(i) => i,
+            None => {
+                dirs.push(WatchDirEntry {
+                    name: name.to_string(),
+                    rel_path: rel,
+                    counts: WatchCounts::default(),
+                });
+                dirs.len() - 1
+            }
+        };
+        count(&mut dirs[i].counts, r);
+    }
+    dirs.sort_by_key(|d| d.name.to_lowercase());
+    files.sort_by_key(|f| f.file_name.to_lowercase());
+    WatchDirView {
+        crumbs,
+        dirs,
+        files,
+    }
+}
+
+fn real_key(p: &Path) -> Option<PathBuf> {
+    let r = std::fs::canonicalize(p).ok()?;
+    let s = r.to_string_lossy().into_owned();
+    Some(PathBuf::from(if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }))
+}
+
+/// Canonical directories reachable from `root`, following junctions and symlinks.
+fn reached_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut out = Vec::new();
+    while let Some((d, depth)) = stack.pop() {
+        let Some(k) = real_key(&d) else { continue };
+        if depth > 32 || !seen.insert(k.clone()) {
+            continue;
+        }
+        out.push(k);
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                if std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()) {
+                    stack.push((e.path(), depth + 1));
+                }
+            }
+        }
+    }
+    out
 }
 
 struct DiskFile {
     rel: String,
     abs: PathBuf,
+    real: Option<PathBuf>,
     size: u64,
     mtime: i64,
 }
@@ -61,7 +186,9 @@ fn scan_dir_inner(
     };
     for e in rd.flatten() {
         let p = e.path();
-        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
         if meta.is_dir() {
             scan_dir_inner(root, &p, out, seen, depth + 1);
         } else if meta.is_file() && is_video_file(&p) {
@@ -80,6 +207,7 @@ fn scan_dir_inner(
                 .map_or(0, |d| d.as_millis() as i64);
             out.push(DiskFile {
                 rel,
+                real: real_key(&p),
                 abs: p,
                 size: meta.len(),
                 mtime,
@@ -192,6 +320,7 @@ impl AppService {
                 path.display()
             )));
         }
+        self.check_overlap(path)?;
         let w = self.with_store(|s| {
             if let Some(p) = opts.parent_folder_id {
                 self.own_folder(s, p)?;
@@ -203,6 +332,68 @@ impl AppService {
         self.emit(ServiceEvent::FoldersChanged);
         self.emit(ServiceEvent::QueueChanged);
         Ok(w)
+    }
+
+    fn check_overlap(&self, path: &Path) -> CoreResult<()> {
+        let Some(new_root) = real_key(path) else {
+            return Ok(());
+        };
+        let new_dirs = reached_dirs(path);
+        for w in self.watched_folders()? {
+            let p = Path::new(&w.path);
+            let name = folder_name_of(p);
+            let Some(root) = real_key(p) else { continue };
+            if root == new_root {
+                return Err(CoreError::Invalid(format!("{} is already watched", w.path)));
+            }
+            if reached_dirs(p).iter().any(|d| new_root.starts_with(d)) {
+                return Err(CoreError::Invalid(format!(
+                    "Already covered by watched folder {name}"
+                )));
+            }
+            if new_dirs.iter().any(|d| root.starts_with(d)) {
+                return Err(CoreError::Invalid(format!(
+                    "{name} is already watched inside this folder. Remove that watch first."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Canonical file paths tracked by watches created before `id`.
+    fn claimed_before(&self, id: WatchId) -> CoreResult<HashMap<PathBuf, String>> {
+        let mut out = HashMap::new();
+        for w in self.watched_folders()?.into_iter().filter(|w| w.id < id) {
+            let root = PathBuf::from(&w.path);
+            let mut disk = Vec::new();
+            scan_dir(&root, &root, &mut disk);
+            let name = folder_name_of(&root);
+            for d in disk {
+                if let Some(r) = d.real {
+                    out.entry(r).or_insert_with(|| name.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Warning for a watch whose files are already tracked by an earlier watch.
+    pub fn watch_overlap_warning(&self, id: WatchId) -> CoreResult<Option<String>> {
+        let claimed = self.claimed_before(id)?;
+        if claimed.is_empty() {
+            return Ok(None);
+        }
+        let root = PathBuf::from(self.with_store(|s| self.own_watch(s, id))?.path);
+        let mut disk = Vec::new();
+        scan_dir(&root, &root, &mut disk);
+        Ok(disk
+            .iter()
+            .find_map(|d| d.real.as_ref().and_then(|r| claimed.get(r)))
+            .map(|name| {
+                format!(
+                    "This folder overlaps watched folder {name}; files tracked there are skipped here. Remove this watch."
+                )
+            }))
     }
 
     /// Changes options; a new parent moves the watched folder's DriveYT folder there.
@@ -264,8 +455,10 @@ impl AppService {
     /// Files already seen with the same size and mtime are never enqueued again.
     pub fn scan_watched_folder(&self, id: WatchId) -> CoreResult<usize> {
         let root_path = PathBuf::from(self.with_store(|s| self.own_watch(s, id))?.path);
+        let claimed = self.claimed_before(id)?;
         let mut disk = Vec::new();
         scan_dir(&root_path, &root_path, &mut disk);
+        disk.retain(|d| d.real.as_ref().is_none_or(|r| !claimed.contains_key(r)));
         let (added, changed) = self.with_store(|s| {
             let mut w = self.own_watch(s, id)?;
             let jobs: HashMap<JobId, UploadJob> = s
@@ -380,7 +573,7 @@ impl AppService {
 
     /// Video files of a watched folder: on disk now, plus uploaded files no longer on disk.
     pub fn watched_files(&self, id: WatchId) -> CoreResult<Vec<WatchFileRow>> {
-        let (w, rows, jobs) = self.with_store(|s| {
+        let (w, rows, jobs, titles) = self.with_store(|s| {
             let w = self.own_watch(s, id)?;
             let rows = s.list_watch_files(id)?;
             let jobs: HashMap<JobId, UploadJob> = s
@@ -388,7 +581,19 @@ impl AppService {
                 .into_iter()
                 .map(|j| (j.id, j))
                 .collect();
-            Ok((w, rows, jobs))
+            let titles: HashMap<String, String> = rows
+                .iter()
+                .filter_map(|f| {
+                    let vid = f
+                        .job_id
+                        .and_then(|j| jobs.get(&j))
+                        .and_then(|j| j.video_id.clone())
+                        .or(f.video_id.clone())?;
+                    let t = s.get_video(self.profile, &vid).ok()?.title;
+                    Some((vid, t))
+                })
+                .collect();
+            Ok((w, rows, jobs, titles))
         })?;
         let root = PathBuf::from(&w.path);
         let mut disk = Vec::new();
@@ -418,14 +623,24 @@ impl AppService {
                 continue;
             }
             seen.insert(f.rel_path.clone());
-            out.push(row_for(
+            let job = f.job_id.and_then(|j| jobs.get(&j));
+            let video_id = job.and_then(|j| j.video_id.clone()).or(f.video_id.clone());
+            let title = video_id
+                .as_ref()
+                .and_then(|v| titles.get(v).cloned())
+                .or_else(|| job.map(|j| j.title.clone()))
+                .unwrap_or_default();
+            let mut row = row_for(
                 &f.rel_path,
                 present.unwrap_or(f.size),
                 status,
                 state,
                 f.job_id,
                 present.is_some(),
-            ));
+            );
+            row.video_id = video_id;
+            row.title = title;
+            out.push(row);
         }
         for (rel, size) in &on_disk {
             if !seen.contains(rel) {
@@ -462,6 +677,8 @@ fn row_for(
         job_state,
         job_id,
         on_disk,
+        video_id: None,
+        title: String::new(),
     }
 }
 
@@ -657,6 +874,87 @@ mod tests {
         assert_eq!(lim.resume_at, next);
         env.svc.unblock(UploadState::BlockedLimit).unwrap();
         assert_eq!(env.svc.queue_snapshot().unwrap().upload_limit, None);
+    }
+
+    fn row(rel: &str, status: WatchFileStatus) -> WatchFileRow {
+        row_for(rel, 1, status, None, None, true)
+    }
+
+    #[test]
+    fn dir_view_groups_subfolders_with_totals() {
+        let rows = vec![
+            row("top.mp4", WatchFileStatus::Waiting),
+            row("Labs/a.mp4", WatchFileStatus::UploadedOnDisk),
+            row("Labs/b.mp4", WatchFileStatus::Waiting),
+            row("Labs/deep/c.mp4", WatchFileStatus::Uploading),
+            row("Other/d.mp4", WatchFileStatus::UploadedRemoved),
+        ];
+        let v = watch_dir_view("Root", &rows, "");
+        assert_eq!(v.crumbs, vec![("Root".into(), String::new())]);
+        assert_eq!(v.files.len(), 1);
+        assert_eq!(v.dirs.len(), 2);
+        assert_eq!(v.dirs[0].name, "Labs");
+        assert_eq!(
+            v.dirs[0].counts,
+            WatchCounts {
+                total: 3,
+                waiting: 1,
+                uploading: 1,
+                uploaded: 1
+            }
+        );
+        let v = watch_dir_view("Root", &rows, "Labs");
+        assert_eq!(v.crumbs[1], ("Labs".into(), "Labs".into()));
+        assert_eq!(v.files.len(), 2);
+        assert_eq!(v.dirs[0].rel_path, "Labs/deep");
+        let v = watch_dir_view("Root", &rows, "Labs/deep");
+        assert_eq!(v.crumbs.len(), 3);
+        assert_eq!(v.files[0].file_name, "c.mp4");
+        let v = watch_dir_view("Root", &rows, "Labs/gone");
+        assert_eq!(v.crumbs.len(), 2);
+    }
+
+    #[test]
+    fn overlapping_watches_are_rejected() {
+        let env = env_with(vec![], "watch-overlap");
+        let root = env.dir.join("Over");
+        let sub = root.join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let other = env.dir.join("Other");
+        std::fs::create_dir_all(other.join("Inner")).unwrap();
+        env.svc.add_watched_folder(&root, opts()).unwrap();
+        assert!(env.svc.add_watched_folder(&root, opts()).is_err());
+        let e = env.svc.add_watched_folder(&sub, opts()).unwrap_err();
+        assert!(e.to_string().contains("Already covered"));
+        env.svc
+            .add_watched_folder(&other.join("Inner"), opts())
+            .unwrap();
+        let e = env.svc.add_watched_folder(&other, opts()).unwrap_err();
+        assert!(e.to_string().contains("already watched inside"));
+    }
+
+    #[test]
+    fn overlapping_saved_watch_skips_claimed_files() {
+        let env = env_with(vec![], "watch-overlap-saved");
+        let root = env.dir.join("O");
+        write(&root.join("S/a.mp4"), 10);
+        let a = env.svc.add_watched_folder(&root, opts()).unwrap();
+        let b = env
+            .svc
+            .with_store(|s| {
+                s.create_watch(
+                    env.svc.profile,
+                    &root.join("S").to_string_lossy(),
+                    None,
+                    &opts(),
+                )
+            })
+            .unwrap();
+        env.svc.scan_watched_folders().unwrap();
+        assert_eq!(env.svc.scan_watched_folders().unwrap(), 1);
+        assert_eq!(env.svc.queue_snapshot().unwrap().jobs.len(), 1);
+        assert!(env.svc.watch_overlap_warning(a.id).unwrap().is_none());
+        assert!(env.svc.watch_overlap_warning(b.id).unwrap().is_some());
     }
 
     #[test]

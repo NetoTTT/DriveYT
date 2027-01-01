@@ -7,9 +7,9 @@ import { SettingsPage } from "pages/settings.slint";
 import { Theme } from "theme.slint";
 import { MonoLabel, NavTab } from "components/kit.slint";
 import { BulkEditDialog } from "components/bulk_edit_dialog.slint";
-import { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo, WatchItem, WatchFileItem } from "types.slint";
+import { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo, WatchItem, WatchFileItem, WatchCrumb, WatchDirItem } from "types.slint";
 
-export { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo, WatchItem, WatchFileItem }
+export { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo, WatchItem, WatchFileItem, WatchCrumb, WatchDirItem }
 
 export component MainWindow inherits Window {
     title: "DriveYT";
@@ -47,6 +47,8 @@ export component MainWindow inherits Window {
     in property <string> upload-limit-text;
     in property <[WatchItem]> watches;
     in property <[WatchFileItem]> watch-files;
+    in property <[WatchCrumb]> watch-crumbs;
+    in property <[WatchDirItem]> watch-dirs;
     in-out property <int> uploads-tab: 0;
     in-out property <int> watch-filter: 0;
     in property <VideoDetails> details;
@@ -115,6 +117,7 @@ export component MainWindow inherits Window {
     callback set-watch-paused(int, bool);
     callback remove-watch(int);
     callback watch-filter-changed(int);
+    callback watch-open-dir(string);
     callback retry-job(int);
     callback cancel-job(int);
     callback save-job(int, string, string, int, int);
@@ -254,6 +257,10 @@ export component MainWindow inherits Window {
                     limit-text: root.upload-limit-text;
                     watches: root.watches;
                     watch-files: root.watch-files;
+                    watch-crumbs: root.watch-crumbs;
+                    watch-dirs: root.watch-dirs;
+                    watch-open-dir(rel) => { root.watch-open-dir(rel); }
+                    open-video(id) => { root.open-video(id, "watch"); }
                     tab <=> root.uploads-tab;
                     watch-filter <=> root.watch-filter;
                     tab-changed(i) => { root.uploads-tab-changed(i); }
