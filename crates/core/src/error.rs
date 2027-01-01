@@ -6,6 +6,10 @@ pub enum CoreError {
     Driver(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("invalid: {0}")]
+    Invalid(String),
+    #[error("storage error: {0}")]
+    Storage(#[from] rusqlite::Error),
     #[error("not implemented")]
     NotImplemented,
 }

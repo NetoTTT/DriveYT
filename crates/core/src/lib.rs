@@ -10,4 +10,5 @@ pub mod verification;
 
 pub use driver::{MockDriver, StudioDriver};
 pub use error::{CoreError, CoreResult};
+pub use store::Store;
 pub use service::AppService;
