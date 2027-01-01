@@ -3,6 +3,8 @@ import { Button } from "kit.slint";
 
 export component BulkBar inherits Rectangle {
     in property <int> count;
+    in property <bool> in-folder;
+    callback remove-from-folder();
     callback edit();
     callback delete-selected();
     callback clear();
@@ -23,6 +25,7 @@ export component BulkBar inherits Rectangle {
         Text { text: root.count + " selected"; font-weight: 700; color: Theme.ink; vertical-alignment: center; }
         Rectangle { horizontal-stretch: 1; }
         Button { text: "Edit"; primary: true; clicked => { root.confirm-delete = false; root.edit(); } }
+        if root.in-folder: Button { text: "Remove from folder"; clicked => { root.confirm-delete = false; root.remove-from-folder(); } }
         Button {
             text: root.confirm-delete ? "Confirm delete" : "Delete";
             danger: root.confirm-delete;

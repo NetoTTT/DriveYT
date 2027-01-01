@@ -1052,10 +1052,14 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
                 s.request.filter.folder_id = folder;
                 s.request.filter.unfiled = unfiled;
                 s.request.page = 0;
+                s.checked.clear();
+                s.selected = None;
             }
             if let Some(w) = c.ui() {
                 w.set_selected_folder(id);
             }
+            c.sync_selection();
+            c.load_details();
             c.sync_linked();
             c.load_nav();
             c.load_videos();
@@ -1218,6 +1222,34 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
         with_ctx(|c| {
             let ids = c.state.borrow().page_ids.clone();
             c.set_checked(&ids, on);
+        })
+    });
+    window.on_remove_one_from_folder(|vid| {
+        with_ctx(|c| {
+            let Some(f) = c.state.borrow().request.filter.folder_id else {
+                return c.status("Select a folder first");
+            };
+            let svc = c.service.clone();
+            let vid = vid.to_string();
+            c.spawn(
+                async move { svc.remove_videos_from_folder(f, &[vid]).await },
+                |_| "Removed from folder".into(),
+            );
+        })
+    });
+    window.on_bulk_remove_from_folder(|| {
+        with_ctx(|c| {
+            let Some(f) = c.state.borrow().request.filter.folder_id else {
+                return c.status("Select a folder first");
+            };
+            let ids = c.checked_ids();
+            c.set_checked(&ids, false);
+            let n = ids.len();
+            let svc = c.service.clone();
+            c.spawn(
+                async move { svc.remove_videos_from_folder(f, &ids).await },
+                move |_| format!("Removed {n} video(s) from folder"),
+            );
         })
     });
     window.on_clear_selection(|| {

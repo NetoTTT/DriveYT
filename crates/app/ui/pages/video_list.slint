@@ -24,6 +24,9 @@ export component VideoList inherits Card {
     callback bulk-edit();
     callback bulk-delete();
     callback clear-selection();
+    in property <bool> in-folder;
+    callback bulk-remove-from-folder();
+    callback remove-one-from-folder(string);
     in property <data-transfer> drag-data;
     callback drag-video(string);
     callback edit-video(string);
@@ -57,6 +60,8 @@ export component VideoList inherits Card {
         edit => { root.bulk-edit(); }
         delete-selected => { root.bulk-delete(); }
         clear => { root.clear-selection(); }
+        in-folder: root.in-folder;
+        remove-from-folder => { root.bulk-remove-from-folder(); }
     }
     Rectangle {
         height: 22px;
@@ -151,7 +156,7 @@ export component VideoList inherits Card {
 
     menu := PopupWindow {
         x: min(root.menu-x, root.width - 190px);
-        y: min(root.menu-y, root.height - 120px);
+        y: min(root.menu-y, root.height - 150px);
         width: 180px;
         close-policy: close-on-click-outside;
         Rectangle {
@@ -166,6 +171,7 @@ export component VideoList inherits Card {
                 MenuItem { text: "Edit"; clicked => { menu.close(); root.edit-video(root.menu-id); } }
                 MenuItem { text: "Open on YouTube"; clicked => { menu.close(); root.open-video(root.menu-id, "watch"); } }
                 MenuItem { text: "Open in Studio"; clicked => { menu.close(); root.open-video(root.menu-id, "studio"); } }
+                if root.in-folder: MenuItem { text: "Remove from folder"; clicked => { menu.close(); root.remove-one-from-folder(root.menu-id); } }
                 Rectangle { height: 1px; background: Theme.rule; }
                 MenuItem {
                     text: root.menu-confirm ? "Confirm delete" : "Delete";

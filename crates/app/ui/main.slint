@@ -111,6 +111,8 @@ export component MainWindow inherits Window {
     callback bulk-edit-apply(int, int, int);
     callback bulk-delete <=> list.bulk-delete;
     callback clear-selection <=> list.clear-selection;
+    callback bulk-remove-from-folder <=> list.bulk-remove-from-folder;
+    callback remove-one-from-folder <=> list.remove-one-from-folder;
 
     callback select-folder <=> sidebar.select-folder;
     callback create-folder <=> sidebar.create-folder;
@@ -230,6 +232,7 @@ export component MainWindow inherits Window {
                     total-text: root.total-text;
                     busy: root.busy;
                     selection-count: root.selection-count;
+                    in-folder: root.selected-folder >= 0;
                     page-all-checked: root.page-all-checked;
                     drag-data: root.drag-data;
                     bulk-edit => {
