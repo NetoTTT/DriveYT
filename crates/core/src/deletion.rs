@@ -91,6 +91,7 @@ mod tests {
             title: "a".into(),
             description: String::new(),
             visibility: Visibility::Private,
+            made_for_kids: false,
             folder_id: None,
             state: UploadState::Verified,
             video_id: Some("v".into()),

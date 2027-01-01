@@ -41,6 +41,8 @@ pub struct UploadSession {
     pub url: String,
     pub frontend_upload_id: String,
     pub title: String,
+    #[serde(default)]
+    pub made_for_kids: bool,
 }
 
 impl UploadSession {
@@ -296,6 +298,7 @@ impl CdpStudioDriver {
                     &scotty,
                     &session.frontend_upload_id,
                     &session.title,
+                    session.made_for_kids,
                 ),
             )
             .await?;
@@ -371,6 +374,7 @@ impl StudioDriver for CdpStudioDriver {
             url,
             frontend_upload_id: fid,
             title: req.title.clone(),
+            made_for_kids: req.made_for_kids,
         }
         .encode())
     }
@@ -518,6 +522,7 @@ mod tests {
             url: "https://upload.youtube.com/x?id=1".into(),
             frontend_upload_id: "f".into(),
             title: "t".into(),
+            made_for_kids: true,
         };
         assert_eq!(UploadSession::decode(&s.encode()).unwrap(), s);
         assert!(matches!(

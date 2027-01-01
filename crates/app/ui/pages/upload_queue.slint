@@ -18,6 +18,7 @@ export component UploadQueue inherits Card {
     out property <int> visibility: vis.current-index;
     out property <bool> delete-local: del.checked;
     out property <bool> title-from-filename: tff.checked;
+    out property <bool> made-for-kids: mfk.checked;
     callback save-job(int, string, string, int, int);
     callback pause-queue();
     callback resume-queue();
@@ -31,6 +32,7 @@ export component UploadQueue inherits Card {
     vis := SegmentedPicker { model: ["Private", "Unlisted", "Public"]; }
     del := Check { text: "Delete local file after verified"; checked: root.delete-default; }
     tff := Check { text: "Title from file name"; }
+    mfk := Check { text: "Made for kids"; }
     HorizontalLayout {
         spacing: Theme.gap-xs;
         Button { text: "Add files"; primary: true; clicked => { root.pick-files(vis.current-index, del.checked); } }

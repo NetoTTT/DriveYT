@@ -19,7 +19,7 @@ use crate::store::{Store, VideoQuery, VideoSort};
 use crate::thumbnails::{ThumbnailCache, load_thumbnail};
 
 mod bulk;
-pub use bulk::{BulkItemResult, BulkReport};
+pub use bulk::{BulkEdit, BulkItemResult, BulkReport};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "avi", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "3gp", "ts", "mts",
@@ -34,6 +34,7 @@ pub enum ServiceEvent {
     FoldersChanged,
     QueueChanged,
     ConnectionChanged(ConnectionStatus),
+    BulkProgress { done: usize, total: usize },
     Error(String),
 }
 
@@ -93,6 +94,7 @@ pub struct VideoListPage {
 pub struct EnqueueOptions {
     pub folder_id: Option<FolderId>,
     pub visibility: Visibility,
+    pub made_for_kids: bool,
     pub description: String,
     pub delete_local_after: bool,
     pub recursive: bool,
@@ -105,6 +107,7 @@ pub struct JobEdit {
     pub title: Option<String>,
     pub description: Option<String>,
     pub visibility: Option<Visibility>,
+    pub made_for_kids: Option<bool>,
     pub folder_id: Option<Option<FolderId>>,
 }
 
@@ -146,6 +149,7 @@ pub struct JobRow {
     pub can_edit: bool,
     pub description: String,
     pub visibility: Visibility,
+    pub made_for_kids: bool,
     pub folder_id: Option<FolderId>,
 }
 
@@ -222,6 +226,7 @@ fn job_row(j: &UploadJob) -> JobRow {
         can_edit: job_editable(j),
         description: j.description.clone(),
         visibility: j.visibility,
+        made_for_kids: j.made_for_kids,
         folder_id: j.folder_id,
     }
 }
@@ -610,6 +615,9 @@ impl AppService {
             v.title = meta.title.clone();
             v.description = meta.description.clone();
             v.visibility = meta.visibility;
+            if meta.made_for_kids.is_some() {
+                v.made_for_kids = meta.made_for_kids;
+            }
             s.upsert_videos(self.profile, &[v])
         })?;
         self.emit(ServiceEvent::VideosChanged);
@@ -1114,6 +1122,7 @@ impl AppService {
                     },
                     description: opts.description.clone(),
                     visibility: opts.visibility,
+                    made_for_kids: opts.made_for_kids,
                     folder_id: opts.folder_id,
                     delete_local_after: opts.delete_local_after,
                     local_duration_secs: self.probe.duration_secs(&path),
@@ -1166,6 +1175,9 @@ impl AppService {
             }
             if let Some(v) = edit.visibility {
                 j.visibility = v;
+            }
+            if let Some(k) = edit.made_for_kids {
+                j.made_for_kids = k;
             }
             if let Some(f) = edit.folder_id {
                 j.folder_id = f;
@@ -1714,6 +1726,7 @@ mod tests {
                 JobEdit {
                     title: Some("  Summer 2026 ".into()),
                     description: Some("beach day".into()),
+                    made_for_kids: Some(true),
                     visibility: Some(Visibility::Unlisted),
                     folder_id: Some(Some(folder)),
                 },
@@ -1740,11 +1753,36 @@ mod tests {
         assert_eq!(v.title, "Summer 2026");
         assert_eq!(v.description, "beach day");
         assert_eq!(v.visibility, Visibility::Unlisted);
+        assert_eq!(
+            env.driver.metadata_of(&vid).unwrap().made_for_kids,
+            Some(true)
+        );
         assert!(
             env.svc
                 .with_store(|s| s.folder_video_ids(folder))
                 .unwrap()
                 .contains(&vid)
+        );
+    }
+
+    #[test]
+    fn uploads_default_to_not_made_for_kids() {
+        let env = env_with(vec![], "mfk-default");
+        std::fs::write(env.dir.join("a.mp4"), vec![0u8; 10]).unwrap();
+        let id = env
+            .svc
+            .enqueue(&[env.dir.join("a.mp4")], &EnqueueOptions::default())
+            .unwrap()
+            .added[0];
+        assert!(!env.svc.job(id).unwrap().made_for_kids);
+        for _ in 0..50 {
+            block(env.svc.run_queue_tick()).unwrap();
+            env.clock.0.fetch_add(600, Ordering::SeqCst);
+        }
+        let vid = env.svc.job(id).unwrap().video_id.unwrap();
+        assert_eq!(
+            env.driver.metadata_of(&vid).unwrap().made_for_kids,
+            Some(false)
         );
     }
 
@@ -1809,6 +1847,7 @@ mod tests {
             title: "New".into(),
             description: "d".into(),
             visibility: Visibility::Unlisted,
+            made_for_kids: Some(true),
         };
         block(env.svc.edit_metadata("a", meta.clone())).unwrap();
         assert_eq!(env.driver.metadata_of("a"), Some(meta));

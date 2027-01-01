@@ -37,6 +37,7 @@ pub struct UploadRequest {
     pub path: String,
     pub file_size: u64,
     pub title: String,
+    pub made_for_kids: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -50,6 +51,8 @@ pub struct VideoMetadata {
     pub title: String,
     pub description: String,
     pub visibility: Visibility,
+    /// `None` leaves the audience setting untouched.
+    pub made_for_kids: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

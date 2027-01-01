@@ -1,0 +1,90 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Button, Card, MonoLabel, ProgressBar, SegmentedPicker, Select } from "kit.slint";
+
+component Field inherits VerticalLayout {
+    in property <string> label;
+    spacing: Theme.gap-xs;
+    MonoLabel { text: root.label; }
+    @children
+}
+
+export component BulkEditDialog inherits Rectangle {
+    in property <int> count;
+    in property <[string]> folder-names;
+    in property <bool> running;
+    in property <bool> finished;
+    in property <int> done;
+    in property <int> total;
+    in property <[string]> result-lines;
+    callback apply(int, int, int);
+    callback close();
+
+    background: #17141080;
+    TouchArea { }
+
+    Card {
+        title: "Edit " + root.count + (root.count == 1 ? " video" : " videos");
+        tab-color: Theme.yellow;
+        width: min(460px, root.width - 40px);
+        height: self.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: max(20px, (root.height - self.height) / 3);
+
+        Text {
+            text: "Each change is saved video by video.";
+            color: Theme.ink-2;
+            font-size: Theme.font-sm;
+        }
+        Field {
+            label: "VISIBILITY";
+            vis := SegmentedPicker { model: ["No change", "Private", "Unlisted", "Public"]; }
+        }
+        Field {
+            label: "AUDIENCE";
+            aud := SegmentedPicker { model: ["No change", "Not made for kids", "Made for kids"]; }
+        }
+        Field {
+            label: "ADD TO FOLDER";
+            folder := Select { model: root.folder-names; }
+        }
+        if root.running || root.finished: VerticalLayout {
+            spacing: Theme.gap-xs;
+            ProgressBar { progress: root.total > 0 ? root.done / root.total : 0; }
+            MonoLabel { text: root.done + " / " + root.total; color: Theme.ink; }
+        }
+        if root.finished && root.result-lines.length > 0: Rectangle {
+            height: min(140px, root.result-lines.length * 20px + 8px);
+            border-width: 1px;
+            border-color: Theme.rule;
+            ListView {
+                for line[i] in root.result-lines: Text {
+                    x: 6px;
+                    height: 20px;
+                    width: parent.width - 12px;
+                    text: line;
+                    font-weight: i == 0 ? 700 : 400;
+                    color: i == 0 ? Theme.ink : Theme.red;
+                    font-size: Theme.font-sm;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.gap-sm;
+            alignment: end;
+            Button {
+                text: root.finished ? "Close" : "Cancel";
+                enabled: !root.running;
+                clicked => { root.close(); }
+            }
+            if !root.finished: Button {
+                text: root.running ? "Applying..." : "Apply";
+                primary: true;
+                enabled: !root.running && (vis.current-index > 0 || aud.current-index > 0 || folder.current-index > 0);
+                clicked => { root.apply(vis.current-index, aud.current-index, folder.current-index); }
+            }
+        }
+    }
+}

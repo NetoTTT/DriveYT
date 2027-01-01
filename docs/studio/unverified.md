@@ -12,6 +12,7 @@ it is trusted. Source of truth for the shapes: `crates/studio/src/payloads.rs` a
 | `POST upload.youtube.com/upload/studio` (resumable start/query/upload) | `bridge.js` `uploadStart`/`uploadQuery`/`uploadChunk` | start body `{"frontendUploadId"}`, header set, that the final chunk response carries `scottyResourceId` |
 | `upload/createvideo` | `create_video` | whole body: `resourceId.scottyResourceId.id`, `initialMetadata` keys, `privacy.newPrivacy: "PRIVATE"` (not the `VIDEO_PRIVACY_*` form), `presumedShort`; response `videoId` location (top level vs `contents.uploadFeedbackItemRenderer...`) |
 | `video_manager/metadata_update` | `metadata_update` | `privacy.newPrivacy` enum form, response `resultCode` values besides `UPDATE_SUCCESS` |
+| `video_manager/metadata_update` (audience) | `made_for_kids_value` | `madeForKids.newMfk` key and the `VIDEO_MADE_FOR_KIDS_MFK`/`_NOT_MFK` values (taken from the editor radio names); also sent in `upload/createvideo` `initialMetadata` |
 | `video_manager/metadata_update` (thumbnail) | `metadata_update_thumbnail` | `videoStill.operation` and `image.dataUri` shape |
 | `video/delete` | `video_delete` | body `{"videoId"}`; Studio may use `creator/enqueue_creator_bulk_delete` instead |
 | `playlist/create` | `playlist_create` | `privacyStatus` enum form (`PRIVATE` vs `PLAYLIST_PRIVACY_*`), response `playlistId` key |

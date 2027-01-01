@@ -469,6 +469,7 @@ impl UploadQueue {
                     path: job.path.clone(),
                     file_size: size,
                     title: job.title.clone(),
+                    made_for_kids: job.made_for_kids,
                 };
                 let session = self.driver.start_upload(&req).await?;
                 job.file_size = Some(size);
@@ -487,6 +488,7 @@ impl UploadQueue {
                     title: job.title.clone(),
                     description: job.description.clone(),
                     visibility: job.visibility,
+                    made_for_kids: Some(job.made_for_kids),
                 };
                 if let Some(at) = self.acquire(job, ActionClass::Write)? {
                     return Ok(Step::Wait(at));
@@ -802,6 +804,7 @@ mod tests {
                     title: format!("t {path}"),
                     description: "d".into(),
                     visibility: Visibility::Unlisted,
+                    made_for_kids: false,
                     folder_id: None,
                     delete_local_after: delete,
                     local_duration_secs: None,
@@ -1336,6 +1339,7 @@ mod tests {
                     title: "t".into(),
                     description: String::new(),
                     visibility: Visibility::Private,
+                    made_for_kids: false,
                     folder_id: None,
                     delete_local_after: true,
                     local_duration_secs: None,

@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::models::Visibility;
+use crate::service::{BulkEdit, BulkReport};
 use crate::store::VideoSort;
 
 pub const VISIBILITIES: [Visibility; 3] = [
@@ -92,6 +93,46 @@ pub fn job_folder_index(folder_ids: &[i64], folder_id: Option<i64>) -> i32 {
     folder_id
         .and_then(|f| folder_ids.iter().position(|x| *x == f))
         .map_or(0, |i| i as i32 + 1)
+}
+
+/// Audience combo in the bulk edit dialog: 0 no change, 1 not made for kids, 2 made for kids.
+pub fn audience_change_at(i: i32) -> Option<bool> {
+    match i {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Builds the bulk edit from the dialog combos; visibility and folder index 0 mean no change.
+pub fn bulk_edit_from(folder_ids: &[i64], visibility: i32, audience: i32, folder: i32) -> BulkEdit {
+    BulkEdit {
+        visibility: visibility_filter_at(visibility),
+        made_for_kids: audience_change_at(audience),
+        add_to_folder: job_folder_at(folder_ids, folder),
+    }
+}
+
+pub fn bulk_progress_text(done: usize, total: usize) -> String {
+    format!("{done} / {total}")
+}
+
+/// Result lines for the bulk edit dialog: a summary, then one line per failed video.
+pub fn bulk_result_lines(report: &BulkReport, title_of: impl Fn(&str) -> String) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{} updated, {} failed",
+        report.succeeded(),
+        report.failed()
+    )];
+    lines.extend(report.items.iter().filter_map(|i| {
+        i.error
+            .as_ref()
+            .map(|e| format!("{}: {e}", title_of(&i.video_id)))
+    }));
+    if let Some(w) = &report.warning {
+        lines.push(w.clone());
+    }
+    lines
 }
 
 pub fn page_all_checked(page_ids: &[String], checked: &BTreeSet<String>) -> bool {
@@ -192,6 +233,38 @@ mod tests {
 
     fn v(ids: &[&str]) -> Vec<String> {
         ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn bulk_edit_from_dialog_indices() {
+        let e = bulk_edit_from(&[7, 9], 0, 0, 0);
+        assert!(e.is_empty());
+        let e = bulk_edit_from(&[7, 9], 2, 1, 2);
+        assert_eq!(e.visibility, Some(Visibility::Unlisted));
+        assert_eq!(e.made_for_kids, Some(false));
+        assert_eq!(e.add_to_folder, Some(9));
+        assert_eq!(audience_change_at(2), Some(true));
+        assert_eq!(bulk_progress_text(3, 10), "3 / 10");
+    }
+
+    #[test]
+    fn bulk_result_lines_list_failures() {
+        use crate::service::BulkItemResult;
+        let report = BulkReport {
+            items: vec![
+                BulkItemResult {
+                    video_id: "a".into(),
+                    error: None,
+                },
+                BulkItemResult {
+                    video_id: "b".into(),
+                    error: Some("boom".into()),
+                },
+            ],
+            warning: None,
+        };
+        let lines = bulk_result_lines(&report, |id| format!("T{id}"));
+        assert_eq!(lines, ["1 updated, 1 failed", "Tb: boom"]);
     }
 
     #[test]

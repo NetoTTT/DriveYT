@@ -53,6 +53,30 @@ impl BulkReport {
     }
 }
 
+/// Changes applied video by video through the per-video metadata update. `None` means no change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkEdit {
+    pub visibility: Option<Visibility>,
+    pub made_for_kids: Option<bool>,
+    pub add_to_folder: Option<FolderId>,
+}
+
+impl BulkEdit {
+    pub fn is_empty(&self) -> bool {
+        self.visibility.is_none() && self.made_for_kids.is_none() && self.add_to_folder.is_none()
+    }
+}
+
+fn halt_reason(e: &CoreError) -> Option<String> {
+    match e {
+        CoreError::AuthRequired | CoreError::UploadLimit(_) => Some(format!("skipped after: {e}")),
+        CoreError::Transient(m) if m.starts_with("rate limited") => {
+            Some(format!("skipped after: {m}"))
+        }
+        _ => None,
+    }
+}
+
 fn dedup(ids: &[VideoId]) -> Vec<VideoId> {
     let mut seen = std::collections::HashSet::new();
     ids.iter().filter(|v| seen.insert(*v)).cloned().collect()
@@ -135,43 +159,90 @@ impl AppService {
         videos: &[VideoId],
         visibility: Visibility,
     ) -> CoreResult<BulkReport> {
+        self.bulk_edit(
+            videos,
+            &BulkEdit {
+                visibility: Some(visibility),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Applies `edit` one video at a time, like opening and saving each video in Studio.
+    /// Stops calling YouTube after auth, upload-limit or rate-limit errors; emits `BulkProgress`.
+    pub async fn bulk_edit(&self, videos: &[VideoId], edit: &BulkEdit) -> CoreResult<BulkReport> {
+        if edit.is_empty() {
+            return Err(CoreError::Invalid("nothing to change".into()));
+        }
+        if let Some(f) = edit.add_to_folder {
+            self.with_store(|s| self.own_folder(s, f))?;
+        }
+        let ids = dedup(videos);
+        let total = ids.len();
         let mut report = BulkReport::default();
         let mut halted: Option<String> = None;
-        for id in dedup(videos) {
-            if let Some(msg) = &halted {
-                report.push(&id, Err(CoreError::Transient(msg.clone())));
-                continue;
+        let mut meta_changed = false;
+        let mut folder_changed = false;
+        self.emit(ServiceEvent::BulkProgress { done: 0, total });
+        for (i, id) in ids.iter().enumerate() {
+            let r = match &halted {
+                Some(msg) => Err(CoreError::Transient(msg.clone())),
+                None => self.edit_one(id, edit).await,
+            };
+            match &r {
+                Ok((m, f)) => {
+                    meta_changed |= m;
+                    folder_changed |= f;
+                }
+                Err(e) if halted.is_none() => halted = halt_reason(e),
+                Err(_) => {}
             }
-            let r = self.set_one_visibility(&id, visibility).await;
-            if let Err(e @ (CoreError::AuthRequired | CoreError::UploadLimit(_))) = &r {
-                halted = Some(format!("skipped after: {e}"));
-            } else if let Err(CoreError::Transient(m)) = &r
-                && m.starts_with("rate limited")
-            {
-                halted = Some(format!("skipped after: {m}"));
-            }
-            report.push(&id, r);
+            report.push(id, r.map(|_| ()));
+            self.emit(ServiceEvent::BulkProgress { done: i + 1, total });
         }
-        if report.succeeded() > 0 {
+        if meta_changed || folder_changed {
             self.emit(ServiceEvent::VideosChanged);
+        }
+        if let (true, Some(f)) = (folder_changed, edit.add_to_folder) {
+            report = self.finish_folder_bulk(report, &[f]).await;
         }
         Ok(report)
     }
 
-    async fn set_one_visibility(&self, id: &VideoId, visibility: Visibility) -> CoreResult<()> {
+    async fn edit_one(&self, id: &VideoId, edit: &BulkEdit) -> CoreResult<(bool, bool)> {
         let mut video = self.with_store(|s| s.get_video(self.profile, id))?;
-        if video.visibility == visibility {
-            return Ok(());
+        let visibility = edit.visibility.filter(|v| *v != video.visibility);
+        let made_for_kids = edit
+            .made_for_kids
+            .filter(|k| video.made_for_kids != Some(*k));
+        let meta_changed = visibility.is_some() || made_for_kids.is_some();
+        if meta_changed {
+            self.acquire(ActionClass::Write)?;
+            let meta = VideoMetadata {
+                title: video.title.clone(),
+                description: video.description.clone(),
+                visibility: visibility.unwrap_or(video.visibility),
+                made_for_kids,
+            };
+            self.driver.set_metadata(id, &meta).await?;
+            video.visibility = meta.visibility;
+            if made_for_kids.is_some() {
+                video.made_for_kids = made_for_kids;
+            }
+            self.with_store(|s| s.upsert_videos(self.profile, &[video]))?;
         }
-        self.acquire(ActionClass::Write)?;
-        let meta = VideoMetadata {
-            title: video.title.clone(),
-            description: video.description.clone(),
-            visibility,
-        };
-        self.driver.set_metadata(id, &meta).await?;
-        video.visibility = visibility;
-        self.with_store(|s| s.upsert_videos(self.profile, &[video]))
+        let mut folder_changed = false;
+        if let Some(f) = edit.add_to_folder {
+            folder_changed = self.with_store(|s| {
+                if s.folders_of_video(self.profile, id)?.contains(&f) {
+                    return Ok(false);
+                }
+                s.add_to_folder(f, id)?;
+                Ok(true)
+            })?;
+        }
+        Ok((meta_changed, folder_changed))
     }
 
     /// Permanently deletes videos from the channel, one result per video. Requires `confirmed`.
@@ -325,6 +396,54 @@ mod tests {
         .unwrap();
         assert_eq!(r.failed(), 2);
         assert_eq!(env.svc.video("a").unwrap().visibility, Visibility::Private);
+    }
+
+    #[test]
+    fn bulk_edit_applies_per_video_skips_noops_and_reports_progress() {
+        let env = env_with(sample(), "bulk-edit");
+        block(env.svc.refresh_videos()).unwrap();
+        let f = env.svc.create_folder(None, "F").unwrap();
+        block(env.svc.bulk_add_to_folder(f, &ids(&["b"]))).unwrap();
+        let rx = env.svc.subscribe();
+        let edit = BulkEdit {
+            visibility: Some(Visibility::Private),
+            made_for_kids: Some(false),
+            add_to_folder: Some(f),
+        };
+        let r = block(env.svc.bulk_edit(&ids(&["a", "b", "missing"]), &edit)).unwrap();
+        assert_eq!(r.failed_ids(), ["missing"]);
+        assert_eq!(env.driver.calls(MockOp::Metadata), 2);
+        let meta = env.driver.metadata_of("b").unwrap();
+        assert_eq!(meta.visibility, Visibility::Private);
+        assert_eq!(meta.made_for_kids, Some(false));
+        assert_eq!(env.svc.video("a").unwrap().made_for_kids, Some(false));
+        let mut in_f = env.svc.with_store(|s| s.folder_video_ids(f)).unwrap();
+        in_f.sort();
+        assert_eq!(in_f, ["a", "b"]);
+        let progress: Vec<_> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                ServiceEvent::BulkProgress { done, total } => Some((done, total)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(progress, [(0, 3), (1, 3), (2, 3), (3, 3)]);
+
+        let r = block(env.svc.bulk_edit(&ids(&["a", "b"]), &edit)).unwrap();
+        assert_eq!(r.succeeded(), 2);
+        assert_eq!(env.driver.calls(MockOp::Metadata), 2);
+
+        let kids = BulkEdit {
+            made_for_kids: Some(true),
+            ..Default::default()
+        };
+        env.driver.fail_next(MockOp::Metadata, MockFailure::Auth);
+        let r = block(env.svc.bulk_edit(&ids(&["a", "b", "c"]), &kids)).unwrap();
+        assert_eq!(r.failed(), 3);
+        assert_eq!(env.driver.calls(MockOp::Metadata), 3);
+        assert_eq!(env.svc.video("b").unwrap().made_for_kids, Some(false));
+
+        assert!(block(env.svc.bulk_edit(&ids(&["a"]), &BulkEdit::default())).is_err());
     }
 
     #[test]

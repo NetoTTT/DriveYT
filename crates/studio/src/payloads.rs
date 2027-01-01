@@ -133,13 +133,28 @@ pub fn get_creator_videos(ids: &[&str]) -> Value {
     json!({ "videoIds": ids, "mask": video_mask() })
 }
 
-pub fn metadata_update(video_id: &str, meta: &VideoMetadata) -> Value {
+/// Audience shape is unverified; named after the Studio radio values.
+pub fn made_for_kids_value(made_for_kids: bool) -> Value {
     json!({
+        "newMfk": if made_for_kids {
+            "VIDEO_MADE_FOR_KIDS_MFK"
+        } else {
+            "VIDEO_MADE_FOR_KIDS_NOT_MFK"
+        }
+    })
+}
+
+pub fn metadata_update(video_id: &str, meta: &VideoMetadata) -> Value {
+    let mut body = json!({
         "externalVideoId": video_id,
         "title": { "newTitle": meta.title },
         "description": { "newDescription": meta.description },
         "privacy": { "newPrivacy": privacy_str(meta.visibility) },
-    })
+    });
+    if let Some(k) = meta.made_for_kids {
+        body["madeForKids"] = made_for_kids_value(k);
+    }
+    body
 }
 
 /// Custom thumbnail upload through metadata_update. Shape is unverified against a live save.
@@ -160,6 +175,7 @@ pub fn create_video(
     scotty_resource_id: &str,
     frontend_upload_id: &str,
     title: &str,
+    made_for_kids: bool,
 ) -> Value {
     json!({
         "resourceId": { "scottyResourceId": { "id": scotty_resource_id } },
@@ -168,6 +184,7 @@ pub fn create_video(
             "title": { "newTitle": title },
             "description": { "newDescription": "", "shouldSegment": true },
             "privacy": { "newPrivacy": "PRIVATE" },
+            "madeForKids": made_for_kids_value(made_for_kids),
             "draftState": { "isDraft": false }
         },
         "channelId": channel_id,
@@ -388,6 +405,7 @@ impl RawVideo {
             id: self.video_id,
             title: self.title,
             description: self.description,
+            made_for_kids: None,
         }
     }
 
@@ -834,12 +852,22 @@ mod tests {
             title: "T".into(),
             description: "D".into(),
             visibility: Visibility::Unlisted,
+            made_for_kids: None,
         };
         let b = metadata_update("v1", &meta);
         assert_eq!(b["externalVideoId"], "v1");
         assert_eq!(b["title"]["newTitle"], "T");
         assert_eq!(b["description"]["newDescription"], "D");
         assert_eq!(b["privacy"]["newPrivacy"], "VIDEO_PRIVACY_UNLISTED");
+        assert!(b.get("madeForKids").is_none());
+        let kids = VideoMetadata {
+            made_for_kids: Some(false),
+            ..meta
+        };
+        assert_eq!(
+            metadata_update("v1", &kids)["madeForKids"]["newMfk"],
+            "VIDEO_MADE_FOR_KIDS_NOT_MFK"
+        );
     }
 
     #[test]
@@ -863,7 +891,15 @@ mod tests {
 
     #[test]
     fn create_video_roundtrip() {
-        let b = create_video("UC1", "scotty", "fe-1", "Title");
+        let b = create_video("UC1", "scotty", "fe-1", "Title", false);
+        assert_eq!(
+            b["initialMetadata"]["madeForKids"]["newMfk"],
+            "VIDEO_MADE_FOR_KIDS_NOT_MFK"
+        );
+        assert_eq!(
+            create_video("UC1", "s", "f", "T", true)["initialMetadata"]["madeForKids"]["newMfk"],
+            "VIDEO_MADE_FOR_KIDS_MFK"
+        );
         assert_eq!(b["resourceId"]["scottyResourceId"]["id"], "scotty");
         assert_eq!(b["frontendUploadId"], "fe-1");
         assert_eq!(b["initialMetadata"]["title"]["newTitle"], "Title");

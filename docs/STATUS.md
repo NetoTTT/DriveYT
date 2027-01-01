@@ -14,6 +14,8 @@ DriveYT is a native desktop wrapper of YouTube Studio that makes a channel feel 
 - Thumbnails (`thumbnails.rs`): validation and local cache.
 - Settings (`settings.rs`), view-model helpers (`viewmodel.rs`), folder tree helpers (`folders.rs`).
 - `StudioDriver` trait and `MockDriver` (uploads, processing, playlists, delete, thumbnails, session states, injected failures).
+- Audience: `made_for_kids` on jobs (default false, sent on every upload), cached per video, optional in `VideoMetadata`.
+- Bulk edit (`BulkEdit`: visibility, audience, add to folder) applied video by video through `set_metadata`, never through Studio's bulk-edit jobs; skips no-ops, halts on auth/limit/rate errors, emits `BulkProgress`.
 - `AppService` facade: video list and refresh, folders and counts, Unfiled view, breadcrumbs, playlist mirroring (link/unlink/resync), bulk ops, metadata and thumbnail edits, enqueue with job editing, queue snapshot and control, settings, connection polling, events.
 
 ### crates/studio (CDP driver)
@@ -24,7 +26,7 @@ DriveYT is a native desktop wrapper of YouTube Studio that makes a channel feel 
 
 ### crates/app (Slint, thin)
 - Pages: sidebar (folder tree, Unfiled, breadcrumb, playlist link), video list (paging, search, filters, sort, checkboxes, thumbnails), details editor, upload queue (progress, inline job editor, pause banner, OS file drop), settings (connection, Chrome launch).
-- Components: bulk bar, job editor. Drag video rows and folders onto sidebar folders.
+- Components: selection bar (N selected, Edit, Delete, Clear), bulk edit dialog (visibility, audience, add to folder, progress x / N, per-video failures), job editor. Drag video rows and folders onto sidebar folders.
 - Glue only in `glue.rs`; decisions live in `core::viewmodel`.
 
 ## How to run

@@ -110,6 +110,10 @@ CREATE TABLE settings (
 ALTER TABLE upload_jobs ADD COLUMN local_duration_secs REAL;
 ALTER TABLE upload_jobs ADD COLUMN processing_started_at INTEGER;
 "#,
+    r#"
+ALTER TABLE upload_jobs ADD COLUMN made_for_kids INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE videos ADD COLUMN made_for_kids INTEGER;
+"#,
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -558,13 +562,14 @@ impl Store {
         {
             let mut st = tx.prepare(
                 "INSERT INTO videos (profile_id, id, title, description, visibility, duration_secs,
-                 thumbnail_url, status, published_at, view_count, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 thumbnail_url, status, published_at, view_count, synced_at, made_for_kids)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(profile_id, id) DO UPDATE SET title = excluded.title,
                  description = excluded.description, visibility = excluded.visibility,
                  duration_secs = excluded.duration_secs, thumbnail_url = excluded.thumbnail_url,
                  status = excluded.status, published_at = excluded.published_at,
-                 view_count = excluded.view_count, synced_at = excluded.synced_at",
+                 view_count = excluded.view_count, synced_at = excluded.synced_at,
+                 made_for_kids = COALESCE(excluded.made_for_kids, videos.made_for_kids)",
             )?;
             let at = now();
             for v in videos {
@@ -579,7 +584,8 @@ impl Store {
                     v.status,
                     v.published_at,
                     v.view_count.map(|c| c as i64),
-                    at
+                    at,
+                    v.made_for_kids
                 ])?;
             }
         }
@@ -598,11 +604,12 @@ impl Store {
             status: r.get(6)?,
             published_at: r.get(7)?,
             view_count: r.get::<_, Option<i64>>(8)?.map(|c| c as u64),
+            made_for_kids: r.get(9)?,
         })
     }
 
     const VIDEO_COLS: &'static str = "v.id, v.title, v.description, v.visibility, v.duration_secs,
-        v.thumbnail_url, v.status, v.published_at, v.view_count";
+        v.thumbnail_url, v.status, v.published_at, v.view_count, v.made_for_kids";
 
     pub fn get_video(&self, profile: ProfileId, id: &str) -> CoreResult<Video> {
         let sql = format!(
@@ -706,8 +713,8 @@ impl Store {
         let at = now();
         self.conn.execute(
             "INSERT INTO upload_jobs (profile_id, path, title, description, visibility, folder_id,
-             state, delete_local_after, created_at, updated_at, local_duration_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+             state, delete_local_after, created_at, updated_at, local_duration_secs, made_for_kids)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)",
             params![
                 j.profile_id,
                 j.path,
@@ -718,7 +725,8 @@ impl Store {
                 UploadState::Queued.as_str(),
                 j.delete_local_after,
                 at,
-                j.local_duration_secs
+                j.local_duration_secs,
+                j.made_for_kids
             ],
         )?;
         self.get_job(self.conn.last_insert_rowid())
@@ -728,7 +736,7 @@ impl Store {
         "id, profile_id, path, title, description, visibility, folder_id,
         state, video_id, delete_local_after, local_deleted, attempts, error, created_at, updated_at,
         file_size, upload_offset, upload_session, next_attempt_at, resume_state, verified_at,
-        local_duration_secs, processing_started_at";
+        local_duration_secs, processing_started_at, made_for_kids";
 
     fn job_row(r: &Row) -> rusqlite::Result<UploadJob> {
         let state: String = r.get(7)?;
@@ -758,6 +766,7 @@ impl Store {
             verified_at: r.get(20)?,
             local_duration_secs: r.get(21)?,
             processing_started_at: r.get(22)?,
+            made_for_kids: r.get(23)?,
         })
     }
 
@@ -790,7 +799,7 @@ impl Store {
              folder_id = ?6, state = ?7, video_id = ?8, delete_local_after = ?9, local_deleted = ?10,
              attempts = ?11, error = ?12, updated_at = ?13, file_size = ?14, upload_offset = ?15,
              upload_session = ?16, next_attempt_at = ?17, resume_state = ?18, verified_at = ?19,
-             local_duration_secs = ?20, processing_started_at = ?21
+             local_duration_secs = ?20, processing_started_at = ?21, made_for_kids = ?22
              WHERE id = ?1",
             params![
                 j.id,
@@ -813,7 +822,8 @@ impl Store {
                 j.resume_state.map(|s| s.as_str()),
                 j.verified_at,
                 j.local_duration_secs,
-                j.processing_started_at
+                j.processing_started_at,
+                j.made_for_kids
             ],
         )?;
         Self::expect_one(n, || format!("job {}", j.id))?;
@@ -1183,6 +1193,7 @@ mod tests {
                 title: "v".into(),
                 description: String::new(),
                 visibility: Visibility::Unlisted,
+                made_for_kids: false,
                 folder_id: Some(f.id),
                 delete_local_after: true,
                 local_duration_secs: None,

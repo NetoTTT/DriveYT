@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Button, Card, Check, Chip, MonoLabel, SegmentedPicker, Select, TextField } from "../components/kit.slint";
+import { Button, Card, Check, Chip, MonoLabel, Select, TextField } from "../components/kit.slint";
 import { VideoItem } from "../types.slint";
 import { BulkBar } from "../components/bulk_bar.slint";
 
@@ -19,14 +19,9 @@ export component VideoList inherits Card {
     callback refresh();
     in property <int> selection-count;
     in property <bool> page-all-checked;
-    in property <[string]> folder-names;
-    in property <bool> in-folder;
     callback toggle-check(string, bool);
     callback check-page(bool);
-    callback bulk-add(int);
-    callback bulk-move(int);
-    callback bulk-remove();
-    callback bulk-visibility(int);
+    callback bulk-edit();
     callback bulk-delete();
     callback clear-selection();
     in property <data-transfer> drag-data;
@@ -38,50 +33,42 @@ export component VideoList inherits Card {
             placeholder-text: "Search";
             accepted => { root.query-changed(search.text, vis.current-index, sort.current-index); }
         }
-        vis := SegmentedPicker {
-            model: ["Any", "Private", "Unlisted", "Public"];
+        vis := Select {
+            preferred-width: 110px;
+            model: ["All", "Private", "Unlisted", "Public"];
             selected => { root.query-changed(search.text, vis.current-index, sort.current-index); }
         }
         sort := Select {
+            preferred-width: 110px;
             model: ["Newest", "Oldest", "Title A-Z", "Title Z-A", "Most viewed"];
             selected => { root.query-changed(search.text, vis.current-index, sort.current-index); }
         }
-        Button { text: root.busy ? "Syncing..." : "Sync"; primary: true; enabled: !root.busy; clicked => { root.refresh(); } }
+        Button { text: root.busy ? "Syncing..." : "Sync"; enabled: !root.busy; clicked => { root.refresh(); } }
     }
     BulkBar {
         count: root.selection-count;
-        folder-names: root.folder-names;
-        in-folder: root.in-folder;
-        add-to-folder(i) => { root.bulk-add(i); }
-        move-to-folder(i) => { root.bulk-move(i); }
-        remove-from-folder => { root.bulk-remove(); }
-        set-visibility(i) => { root.bulk-visibility(i); }
+        edit => { root.bulk-edit(); }
         delete-selected => { root.bulk-delete(); }
         clear => { root.clear-selection(); }
     }
     Rectangle {
-        height: 24px;
-        border-width: 0;
+        height: 22px;
         HorizontalLayout {
             padding-left: 6px;
-            spacing: Theme.gap;
+            padding-right: 8px;
+            spacing: Theme.gap-lg;
             Check { width: 24px; checked: root.page-all-checked; toggled => { root.check-page(self.checked); } }
-            MonoLabel { width: 64px; text: ""; }
-            MonoLabel { horizontal-stretch: 1; text: "TITLE"; }
-            MonoLabel { width: 74px; text: "STATUS"; }
-            MonoLabel { width: 56px; text: "LENGTH"; }
-            MonoLabel { width: 64px; text: "VIEWS"; }
-            MonoLabel { width: 86px; text: "PUBLISHED"; }
+            MonoLabel { horizontal-stretch: 1; text: root.total-text; font-size: Theme.font-xs; }
         }
-        Rectangle { y: parent.height - 2px; height: 2px; background: Theme.ink; }
+        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rule; }
     }
     ListView {
         vertical-stretch: 1;
         for v in root.videos: Rectangle {
-            height: 44px;
-            background: root.selected-video == v.id ? Theme.selected : row-ta.has-hover ? Theme.hover : transparent;
-            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rule; }
-            if root.selected-video == v.id: Rectangle { x: 0; width: 4px; background: Theme.red; }
+            height: 52px;
+            background: root.selected-video == v.id ? Theme.selected : v.checked ? Theme.paper-2 : row-ta.has-hover ? Theme.hover : transparent;
+            Rectangle { x: 6px; width: parent.width - 12px; y: parent.height - 1px; height: 1px; background: Theme.rule; }
+            if root.selected-video == v.id: Rectangle { x: 0; width: 3px; background: Theme.red; }
             DragArea {
                 data: root.drag-data;
                 allow-move: true;
@@ -90,37 +77,46 @@ export component VideoList inherits Card {
                 row-ta := TouchArea { clicked => { root.select-video(v.id); } }
                 HorizontalLayout {
                     padding-left: 6px;
-                    spacing: Theme.gap;
+                    padding-right: 8px;
+                    spacing: Theme.gap-lg;
                     Check { width: 24px; checked: v.checked; toggled => { root.toggle-check(v.id, self.checked); } }
                     VerticalLayout {
                         alignment: center;
                         Rectangle {
-                            width: 64px;
-                            height: 36px;
-                            background: Theme.paper;
-                            border-width: 1.5px;
-                            border-color: Theme.ink;
-                            if v.has-thumb: Image { x: 1.5px; y: 1.5px; source: v.thumb; width: parent.width - 3px; height: parent.height - 3px; image-fit: cover; }
+                            width: 68px;
+                            height: 38px;
+                            background: Theme.paper-2;
+                            border-width: 1px;
+                            border-color: Theme.rule;
+                            clip: true;
+                            if v.has-thumb: Image { source: v.thumb; width: parent.width; height: parent.height; image-fit: cover; }
+                            if v.duration != "": Rectangle {
+                                x: parent.width - self.width - 2px;
+                                y: parent.height - self.height - 2px;
+                                width: dur.preferred-width + 6px;
+                                height: 13px;
+                                background: #171410cc;
+                                dur := Text { text: v.duration; color: Theme.card; font-family: Theme.font-mono; font-size: 9px; }
+                            }
                         }
                     }
                     VerticalLayout {
                         horizontal-stretch: 1;
                         alignment: center;
+                        spacing: 3px;
                         Text { text: v.title; color: Theme.ink; font-weight: 600; overflow: elide; }
-                        MonoLabel { text: v.status != "" ? v.id + "  " + v.status : v.id; font-size: Theme.font-xs; overflow: elide; }
-                    }
-                    VerticalLayout {
-                        width: 74px;
-                        alignment: center;
-                        Chip {
-                            text: v.visibility;
-                            tone: v.visibility == "PUBLIC" ? Theme.green : v.visibility == "UNLISTED" ? Theme.yellow : Theme.paper-2;
-                            text-color: v.visibility == "PUBLIC" ? Theme.on-accent : Theme.ink;
+                        HorizontalLayout {
+                            spacing: Theme.gap;
+                            alignment: start;
+                            Chip {
+                                text: v.visibility == "PUBLIC" ? "Public" : v.visibility == "UNLISTED" ? "Unlisted" : "Private";
+                                tone: v.visibility == "PUBLIC" ? Theme.green : v.visibility == "UNLISTED" ? Theme.yellow : Theme.paper-2;
+                                text-color: v.visibility == "PUBLIC" ? Theme.on-accent : Theme.ink;
+                                border-width: 1px;
+                            }
+                            if v.published != "": MonoLabel { text: v.published; font-size: Theme.font-xs; }
                         }
                     }
-                    MonoLabel { width: 56px; text: v.duration; color: Theme.ink; }
-                    MonoLabel { width: 64px; text: v.views; color: Theme.ink; }
-                    MonoLabel { width: 86px; text: v.published; color: Theme.ink; }
                 }
             }
         }
@@ -128,7 +124,7 @@ export component VideoList inherits Card {
     HorizontalLayout {
         spacing: Theme.gap-sm;
         Button { text: "<"; enabled: root.page > 0; clicked => { root.page-requested(root.page - 1); } }
-        MonoLabel { text: "PAGE " + (root.page + 1) + " / " + max(root.page-count, 1) + "   " + root.total-text; color: Theme.ink; }
+        MonoLabel { text: (root.page + 1) + " / " + max(root.page-count, 1); }
         Button { text: ">"; enabled: root.page + 1 < root.page-count; clicked => { root.page-requested(root.page + 1); } }
         Rectangle { }
     }

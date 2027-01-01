@@ -389,10 +389,6 @@ impl Ctx {
         self.state.borrow().checked.iter().cloned().collect()
     }
 
-    fn folder_at(&self, index: i32) -> Option<i64> {
-        vm::folder_at(&self.state.borrow().folder_ids, index)
-    }
-
     /// Runs a bulk call; on completion unchecks the videos that succeeded.
     fn spawn_bulk<F>(&self, verb: &'static str, fut: F)
     where
@@ -515,6 +511,12 @@ impl Ctx {
                     w.set_connection(connection_to_ui(&st));
                 }
             }
+            ServiceEvent::BulkProgress { done, total } => {
+                if let Some(w) = self.ui() {
+                    w.set_bulk_done(done as i32);
+                    w.set_bulk_total(total as i32);
+                }
+            }
             ServiceEvent::Error(e) => self.status(format!("Error: {e}")),
         }
     }
@@ -562,6 +564,7 @@ impl Ctx {
             title_from_filename: self
                 .ui()
                 .is_some_and(|w| w.get_upload_title_from_filename()),
+            made_for_kids: self.ui().is_some_and(|w| w.get_upload_made_for_kids()),
             ..Default::default()
         };
         if let Some(rep) = self.report(self.service.enqueue(&paths, &opts)) {
@@ -819,45 +822,52 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
             c.set_checked(&ids, false);
         })
     });
-    window.on_bulk_add(|idx| {
+    window.on_bulk_edit_opened(|| {
         with_ctx(|c| {
-            let Some(folder) = c.folder_at(idx) else {
-                return;
-            };
-            let (svc, ids) = (c.service.clone(), c.checked_ids());
-            c.spawn_bulk("Add to folder", async move {
-                svc.bulk_add_to_folder(folder, &ids).await
-            });
+            let Some(w) = c.ui() else { return };
+            w.set_bulk_running(false);
+            w.set_bulk_finished(false);
+            w.set_bulk_done(0);
+            w.set_bulk_total(c.checked_ids().len() as i32);
+            w.set_bulk_result_lines(model(Vec::new()));
         })
     });
-    window.on_bulk_move(|idx| {
+    window.on_bulk_edit_apply(|vis, aud, folder| {
         with_ctx(|c| {
-            let Some(to) = c.folder_at(idx) else { return };
-            let from = c.state.borrow().request.filter.folder_id;
+            let edit = vm::bulk_edit_from(&c.state.borrow().folder_ids, vis, aud, folder);
             let (svc, ids) = (c.service.clone(), c.checked_ids());
-            c.spawn_bulk("Move to folder", async move {
-                svc.bulk_move_to_folder(&ids, from, to).await
-            });
-        })
-    });
-    window.on_bulk_remove(|| {
-        with_ctx(|c| {
-            let Some(folder) = c.state.borrow().request.filter.folder_id else {
-                c.status("Select a folder first");
-                return;
-            };
-            let (svc, ids) = (c.service.clone(), c.checked_ids());
-            c.spawn_bulk("Remove from folder", async move {
-                svc.bulk_remove_from_folder(folder, &ids).await
-            });
-        })
-    });
-    window.on_bulk_visibility(|vis| {
-        with_ctx(|c| {
-            let (svc, ids) = (c.service.clone(), c.checked_ids());
-            let vis = visibility_at(vis);
-            c.spawn_bulk("Set visibility", async move {
-                svc.bulk_set_visibility(&ids, vis).await
+            if let Some(w) = c.ui() {
+                w.set_bulk_running(true);
+                w.set_bulk_total(ids.len() as i32);
+            }
+            let weak = c.window.clone();
+            c.rt.spawn(async move {
+                let r = svc.bulk_edit(&ids, &edit).await;
+                let lines = match &r {
+                    Ok(rep) => vm::bulk_result_lines(rep, |id| {
+                        svc.video(id)
+                            .map(|v| v.title)
+                            .unwrap_or_else(|_| id.to_string())
+                    }),
+                    Err(e) => vec![format!("Edit failed: {e}")],
+                };
+                let _ = weak.upgrade_in_event_loop(move |w| {
+                    w.set_bulk_running(false);
+                    w.set_bulk_finished(true);
+                    w.set_bulk_result_lines(model(lines.iter().map(|l| l.into()).collect()));
+                    with_ctx(|c| {
+                        if let Ok(rep) = &r {
+                            let done: Vec<String> = rep
+                                .items
+                                .iter()
+                                .filter(|i| i.error.is_none())
+                                .map(|i| i.video_id.clone())
+                                .collect();
+                            c.set_checked(&done, false);
+                            c.status(rep.summary("Edit"));
+                        }
+                    });
+                });
             });
         })
     });
@@ -970,6 +980,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
                 title: Some(title.into()),
                 description: Some(description.into()),
                 visibility: Some(visibility_at(vis)),
+                made_for_kids: None,
                 folder_id: Some(folder_id),
             };
             let _ = c.report(c.service.edit_job(id as i64, edit));
@@ -1029,6 +1040,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
                 title: title.to_string(),
                 description: desc.to_string(),
                 visibility: visibility_at(vis),
+                made_for_kids: None,
             };
             c.rt.spawn(async move {
                 let r = svc.edit_metadata(&id, meta).await;

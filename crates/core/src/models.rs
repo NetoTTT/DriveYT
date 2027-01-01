@@ -48,6 +48,8 @@ pub struct Video {
     pub status: Option<String>,
     pub published_at: Option<Timestamp>,
     pub view_count: Option<u64>,
+    #[serde(default)]
+    pub made_for_kids: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +106,8 @@ pub struct UploadJob {
     pub title: String,
     pub description: String,
     pub visibility: Visibility,
+    #[serde(default)]
+    pub made_for_kids: bool,
     pub folder_id: Option<FolderId>,
     pub state: UploadState,
     pub video_id: Option<VideoId>,
@@ -144,6 +148,8 @@ pub struct NewUploadJob {
     pub title: String,
     pub description: String,
     pub visibility: Visibility,
+    #[serde(default)]
+    pub made_for_kids: bool,
     pub folder_id: Option<FolderId>,
     pub delete_local_after: bool,
     pub local_duration_secs: Option<f64>,
