@@ -106,6 +106,10 @@ CREATE TABLE settings (
     value TEXT NOT NULL
 );
 "#,
+    r#"
+ALTER TABLE upload_jobs ADD COLUMN local_duration_secs REAL;
+ALTER TABLE upload_jobs ADD COLUMN processing_started_at INTEGER;
+"#,
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -686,8 +690,8 @@ impl Store {
         let at = now();
         self.conn.execute(
             "INSERT INTO upload_jobs (profile_id, path, title, description, visibility, folder_id,
-             state, delete_local_after, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+             state, delete_local_after, created_at, updated_at, local_duration_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
             params![
                 j.profile_id,
                 j.path,
@@ -697,7 +701,8 @@ impl Store {
                 j.folder_id,
                 UploadState::Queued.as_str(),
                 j.delete_local_after,
-                at
+                at,
+                j.local_duration_secs
             ],
         )?;
         self.get_job(self.conn.last_insert_rowid())
@@ -706,7 +711,8 @@ impl Store {
     const JOB_COLS: &'static str =
         "id, profile_id, path, title, description, visibility, folder_id,
         state, video_id, delete_local_after, local_deleted, attempts, error, created_at, updated_at,
-        file_size, upload_offset, upload_session, next_attempt_at, resume_state, verified_at";
+        file_size, upload_offset, upload_session, next_attempt_at, resume_state, verified_at,
+        local_duration_secs, processing_started_at";
 
     fn job_row(r: &Row) -> rusqlite::Result<UploadJob> {
         let state: String = r.get(7)?;
@@ -734,6 +740,8 @@ impl Store {
                 .get::<_, Option<String>>(19)?
                 .and_then(|s| UploadState::parse(&s)),
             verified_at: r.get(20)?,
+            local_duration_secs: r.get(21)?,
+            processing_started_at: r.get(22)?,
         })
     }
 
@@ -765,7 +773,8 @@ impl Store {
             "UPDATE upload_jobs SET path = ?2, title = ?3, description = ?4, visibility = ?5,
              folder_id = ?6, state = ?7, video_id = ?8, delete_local_after = ?9, local_deleted = ?10,
              attempts = ?11, error = ?12, updated_at = ?13, file_size = ?14, upload_offset = ?15,
-             upload_session = ?16, next_attempt_at = ?17, resume_state = ?18, verified_at = ?19
+             upload_session = ?16, next_attempt_at = ?17, resume_state = ?18, verified_at = ?19,
+             local_duration_secs = ?20, processing_started_at = ?21
              WHERE id = ?1",
             params![
                 j.id,
@@ -786,7 +795,9 @@ impl Store {
                 j.upload_session,
                 j.next_attempt_at,
                 j.resume_state.map(|s| s.as_str()),
-                j.verified_at
+                j.verified_at,
+                j.local_duration_secs,
+                j.processing_started_at
             ],
         )?;
         Self::expect_one(n, || format!("job {}", j.id))?;
@@ -1158,6 +1169,7 @@ mod tests {
                 visibility: Visibility::Unlisted,
                 folder_id: Some(f.id),
                 delete_local_after: true,
+                local_duration_secs: None,
             })
             .unwrap();
         assert_eq!(j.state, UploadState::Queued);

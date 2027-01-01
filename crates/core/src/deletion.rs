@@ -104,6 +104,8 @@ mod tests {
             next_attempt_at: 0,
             resume_state: None,
             verified_at,
+            local_duration_secs: None,
+            processing_started_at: None,
             created_at: 0,
             updated_at: 0,
         }

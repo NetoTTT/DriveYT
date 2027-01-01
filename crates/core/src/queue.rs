@@ -497,6 +497,7 @@ impl UploadQueue {
             }
             UploadState::MetadataSet => {
                 job.state = UploadState::Processing;
+                job.processing_started_at = Some(self.clock.now());
                 Ok(Step::Continue)
             }
             UploadState::Processing => {
@@ -536,8 +537,11 @@ impl UploadQueue {
 
     fn local_context(&self, job: &UploadJob) -> LocalContext {
         LocalContext {
-            local_duration_secs: None,
-            waited_secs: self.clock.now().saturating_sub(job.created_at),
+            local_duration_secs: job.local_duration_secs,
+            waited_secs: self
+                .clock
+                .now()
+                .saturating_sub(job.processing_started_at.unwrap_or(job.created_at)),
         }
     }
 
@@ -800,6 +804,7 @@ mod tests {
                     visibility: Visibility::Unlisted,
                     folder_id: None,
                     delete_local_after: delete,
+                    local_duration_secs: None,
                 })
                 .unwrap()
                 .id
@@ -1010,6 +1015,32 @@ mod tests {
 
     fn block<F: std::future::Future>(f: F) -> F::Output {
         futures::executor::block_on(f)
+    }
+
+    #[test]
+    fn processing_start_drives_hd_wait_and_duration_mismatch_fails() {
+        let env = Env::new(MockDriver::default().with_polls(1), &[("a.mp4", 10)]);
+        let q = env.queue(cfg());
+        let id = env.add("a.mp4", false);
+        let mut j = env.job(id);
+        j.local_duration_secs = Some(30.0);
+        env.store.lock().unwrap().update_job(&j).unwrap();
+
+        env.clock.advance(500);
+        block(q.tick()).unwrap();
+        let j = env.job(id);
+        assert_eq!(j.state, UploadState::Processing);
+        assert_eq!(j.processing_started_at, Some(env.clock.now()));
+        env.clock.advance(7);
+        let ctx = q.local_context(&j);
+        assert_eq!(ctx.waited_secs, 7);
+        assert_eq!(ctx.local_duration_secs, Some(30.0));
+
+        env.clock.advance(q.config().poll_interval_secs);
+        block(q.tick()).unwrap();
+        let j = env.job(id);
+        assert!(j.error.unwrap_or_default().contains("duration mismatch"));
+        assert_ne!(j.state, UploadState::Verified);
     }
 
     #[test]
@@ -1307,6 +1338,7 @@ mod tests {
                     visibility: Visibility::Private,
                     folder_id: None,
                     delete_local_after: true,
+                    local_duration_secs: None,
                 })
                 .unwrap();
             let q = UploadQueue::new(

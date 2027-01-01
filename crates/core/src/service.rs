@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use crate::driver::{PlaylistInfo, StudioDriver, VideoMetadata};
 use crate::error::{CoreError, CoreResult};
 use crate::folders::{FolderNode, flatten_tree, subtree_ids};
+use crate::media::{MediaProbe, Mp4Probe};
 use crate::models::{
     FolderId, JobId, NewUploadJob, ProfileId, Timestamp, UploadJob, UploadState, Video, VideoId,
     Visibility,
@@ -218,6 +219,7 @@ pub struct AppService {
     thumbnails: Option<Arc<ThumbnailCache>>,
     settings_store: Arc<Mutex<Store>>,
     connection: Mutex<ConnectionPoll>,
+    probe: Arc<dyn MediaProbe>,
 }
 
 pub const CONNECTION_CHECK_INTERVAL_SECS: i64 = 30;
@@ -285,7 +287,13 @@ impl AppService {
             synced: AtomicBool::new(false),
             thumbnails: None,
             connection: Mutex::default(),
+            probe: Arc::new(Mp4Probe),
         }
+    }
+
+    pub fn with_media_probe(mut self, probe: Arc<dyn MediaProbe>) -> Self {
+        self.probe = probe;
+        self
     }
 
     /// Keeps settings in a separate store (e.g. on disk while the data store is in memory).
@@ -1012,6 +1020,7 @@ impl AppService {
                     visibility: opts.visibility,
                     folder_id: opts.folder_id,
                     delete_local_after: opts.delete_local_after,
+                    local_duration_secs: self.probe.duration_secs(&path),
                 })
             })?;
             active.insert(path);
@@ -1331,6 +1340,37 @@ mod tests {
             3
         );
         assert!(env.svc.rename_folder(other, "x").is_err());
+    }
+
+    #[test]
+    fn enqueue_probes_local_duration() {
+        struct Fixed;
+        impl MediaProbe for Fixed {
+            fn duration_secs(&self, path: &str) -> Option<f64> {
+                path.ends_with("b.mov").then_some(42.0)
+            }
+        }
+        let mut env = env_with(vec![], "probe");
+        std::fs::write(
+            env.dir.join("a.mp4"),
+            crate::media::fixtures::mp4(0, 1000, 7250),
+        )
+        .unwrap();
+        std::fs::write(env.dir.join("b.mov"), vec![0u8; 4]).unwrap();
+        let r = env
+            .svc
+            .enqueue(&[env.dir.join("a.mp4")], &EnqueueOptions::default())
+            .unwrap();
+        let j = env.svc.with_store(|s| s.get_job(r.added[0])).unwrap();
+        assert_eq!(j.local_duration_secs, Some(7.25));
+
+        env.svc.probe = Arc::new(Fixed);
+        let svc = &env.svc;
+        let r = svc
+            .enqueue(&[env.dir.join("b.mov")], &EnqueueOptions::default())
+            .unwrap();
+        let j = svc.with_store(|s| s.get_job(r.added[0])).unwrap();
+        assert_eq!(j.local_duration_secs, Some(42.0));
     }
 
     #[test]

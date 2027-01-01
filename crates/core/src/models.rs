@@ -117,6 +117,8 @@ pub struct UploadJob {
     pub next_attempt_at: Timestamp,
     pub resume_state: Option<UploadState>,
     pub verified_at: Option<Timestamp>,
+    pub local_duration_secs: Option<f64>,
+    pub processing_started_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -144,6 +146,7 @@ pub struct NewUploadJob {
     pub visibility: Visibility,
     pub folder_id: Option<FolderId>,
     pub delete_local_after: bool,
+    pub local_duration_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

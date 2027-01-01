@@ -2,6 +2,7 @@ pub mod deletion;
 pub mod driver;
 pub mod error;
 pub mod folders;
+pub mod media;
 pub mod models;
 pub mod queue;
 pub mod rate_limit;
@@ -15,6 +16,7 @@ pub use deletion::{DeleteDecision, DeletionPolicy};
 pub use driver::{MockDriver, StudioDriver};
 pub use error::{CoreError, CoreResult};
 pub use folders::FolderNode;
+pub use media::{MediaProbe, Mp4Probe, NoProbe};
 pub use queue::{BreakerStatus, QueueConfig, UploadQueue};
 pub use rate_limit::{
     ActionClass, BucketSpec, Denied, JitterRng, RateLimiter, RateLimits, RateSnapshot, XorShiftRng,
