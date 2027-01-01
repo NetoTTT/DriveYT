@@ -68,6 +68,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = data_dir();
     let log_path = dir.join("logs").join("driveyt.log");
     driveyt_core::log::init(&log_path);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        driveyt_core::log::write("panic", &info.to_string());
+        default_hook(info);
+    }));
     let disk = Store::open(dir.join("driveyt.db"))?;
     let settings = disk.load_settings()?;
     let (mode, url) = match backend_override() {

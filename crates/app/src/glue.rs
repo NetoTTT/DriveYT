@@ -159,8 +159,27 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
 }
 
+thread_local! {
+    static IMAGES: RefCell<std::collections::HashMap<(PathBuf, Option<std::time::SystemTime>), slint::Image>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
 fn load_image(path: Option<&Path>) -> Option<slint::Image> {
-    path.and_then(|p| slint::Image::load_from_path(p).ok())
+    let p = path?;
+    let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let key = (p.to_path_buf(), mtime);
+    if let Some(img) = IMAGES.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(img);
+    }
+    let img = slint::Image::load_from_path(p).ok()?;
+    IMAGES.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 600 {
+            c.clear();
+        }
+        c.insert(key, img.clone());
+    });
+    Some(img)
 }
 
 struct Ctx {
