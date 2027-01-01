@@ -17,6 +17,8 @@ export component Sidebar inherits Panel {
     callback toggle-playlist(int);
     callback resync-playlists();
     in property <bool> selected-linked;
+    in property <bool> drag-enabled: true;
+    callback drop-on-folder(int, bool);
 
     Rectangle {
         height: 26px;
@@ -28,7 +30,15 @@ export component Sidebar inherits Panel {
         vertical-stretch: 1;
         for f in root.folders: Rectangle {
             height: 26px;
-            background: root.selected-folder == f.id ? #dde8ff : transparent;
+            background: drop.has-drag ? #cfe3c8 : root.selected-folder == f.id ? #dde8ff : transparent;
+            drop := DropArea {
+                enabled: root.drag-enabled;
+                can-drop(e) => { return e.proposed-action; }
+                dropped(e) => {
+                    root.drop-on-folder(f.id, e.proposed-action == DragAction.copy);
+                    return e.proposed-action;
+                }
+            }
             Text { x: 6px + f.depth * 14px; text: f.linked ? f.name + "  [PL]" : f.name; vertical-alignment: center; }
             TouchArea { clicked => { root.select-folder(f.id); } }
         }

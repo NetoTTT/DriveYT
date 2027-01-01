@@ -120,6 +120,8 @@ struct UiState {
     folder_ids: Vec<i64>,
     playlist_ids: Vec<String>,
     thumb_tried: HashSet<String>,
+    drag_ids: Vec<String>,
+    dropped_files: Vec<PathBuf>,
 }
 
 fn visibility_at(i: i32) -> Visibility {
@@ -527,6 +529,14 @@ impl Ctx {
         });
     }
 
+    fn flush_dropped_files(&self) {
+        let files = std::mem::take(&mut self.state.borrow_mut().dropped_files);
+        let Some(w) = self.ui() else { return };
+        w.set_file_hover(false);
+        let recursive = files.iter().any(|p| p.is_dir());
+        self.enqueue(files, w.get_upload_visibility(), w.get_upload_delete(), recursive);
+    }
+
     fn enqueue(&self, paths: Vec<PathBuf>, vis: i32, delete_local: bool, recursive: bool) {
         if paths.is_empty() {
             return;
@@ -547,6 +557,45 @@ impl Ctx {
             ));
         }
     }
+}
+
+fn video_drag_data() -> slint::DataTransfer {
+    let mut d = slint::DataTransfer::default();
+    d.set_plain_text("driveyt-videos".into());
+    d
+}
+
+fn install_file_drop(window: &MainWindow) {
+    use slint::winit_030::winit::event::WindowEvent;
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    window.window().on_winit_window_event(|_, ev| {
+        match ev {
+            WindowEvent::HoveredFile(_) => with_ctx(|c| {
+                if let Some(w) = c.ui() {
+                    w.set_file_hover(true);
+                }
+            }),
+            WindowEvent::HoveredFileCancelled => with_ctx(|c| {
+                if let Some(w) = c.ui() {
+                    w.set_file_hover(false);
+                }
+            }),
+            WindowEvent::DroppedFile(path) => with_ctx(|c| {
+                let first = {
+                    let mut s = c.state.borrow_mut();
+                    s.dropped_files.push(path.clone());
+                    s.dropped_files.len() == 1
+                };
+                if first {
+                    slint::Timer::single_shot(Duration::from_millis(50), || {
+                        with_ctx(|c| c.flush_dropped_files())
+                    });
+                }
+            }),
+            _ => return EventResult::Propagate,
+        }
+        EventResult::Propagate
+    });
 }
 
 thread_local! {
@@ -835,6 +884,43 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
         })
     });
     window.on_refresh(|| with_ctx(|c| c.refresh_remote()));
+    window.on_drag_video(|id| {
+        with_ctx(|c| {
+            let mut s = c.state.borrow_mut();
+            s.drag_ids = if s.checked.contains(id.as_str()) {
+                s.checked.iter().cloned().collect()
+            } else {
+                vec![id.to_string()]
+            };
+        })
+    });
+    window.on_drop_on_folder(|folder, copy| {
+        with_ctx(|c| {
+            let (ids, from) = {
+                let mut s = c.state.borrow_mut();
+                (std::mem::take(&mut s.drag_ids), s.request.filter.folder_id)
+            };
+            if ids.is_empty() || folder < 0 {
+                return;
+            }
+            let to = folder as i64;
+            if from == Some(to) {
+                return;
+            }
+            let svc = c.service.clone();
+            if copy || from.is_none() {
+                c.spawn_bulk("Add to folder", async move {
+                    svc.bulk_add_to_folder(to, &ids).await
+                });
+            } else {
+                c.spawn_bulk("Move to folder", async move {
+                    svc.bulk_move_to_folder(&ids, from, to).await
+                });
+            }
+        })
+    });
+    install_file_drop(window);
+    window.set_drag_data(video_drag_data());
     window.on_pick_files(|vis, del| {
         let files = rfd::FileDialog::new()
             .add_filter("Videos", driveyt_core::service::VIDEO_EXTENSIONS)

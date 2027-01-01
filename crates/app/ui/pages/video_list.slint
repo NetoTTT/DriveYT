@@ -27,6 +27,8 @@ export component VideoList inherits Panel {
     callback bulk-visibility(int);
     callback bulk-delete();
     callback clear-selection();
+    in property <data-transfer> drag-data;
+    callback drag-video(string);
 
     HorizontalLayout {
         spacing: 4px;
@@ -69,32 +71,38 @@ export component VideoList inherits Panel {
         for v in root.videos: Rectangle {
             height: 40px;
             background: root.selected-video == v.id ? #dde8ff : transparent;
-            TouchArea { clicked => { root.select-video(v.id); } }
-            HorizontalLayout {
-                padding-left: 6px;
-                spacing: 8px;
-                CheckBox {
-                    width: 24px;
-                    checked: v.checked;
-                    toggled => { root.toggle-check(v.id, self.checked); }
+            DragArea {
+                data: root.drag-data;
+                allow-move: true;
+                allow-copy: true;
+                changed dragging => { if self.dragging { root.drag-video(v.id); } }
+                TouchArea { clicked => { root.select-video(v.id); } }
+                HorizontalLayout {
+                    padding-left: 6px;
+                    spacing: 8px;
+                    CheckBox {
+                        width: 24px;
+                        checked: v.checked;
+                        toggled => { root.toggle-check(v.id, self.checked); }
+                    }
+                    Rectangle {
+                        width: 64px;
+                        height: 36px;
+                        y: 2px;
+                        background: #e4e4e4;
+                        if v.has-thumb: Image { source: v.thumb; width: parent.width; height: parent.height; image-fit: cover; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Text { text: v.title; overflow: elide; }
+                        Text { text: v.id + "  " + v.status; color: #777; font-size: 11px; }
+                    }
+                    Text { width: 70px; text: v.visibility; vertical-alignment: center; }
+                    Text { width: 60px; text: v.duration; vertical-alignment: center; }
+                    Text { width: 70px; text: v.views; vertical-alignment: center; }
+                    Text { width: 90px; text: v.published; vertical-alignment: center; }
                 }
-                Rectangle {
-                    width: 64px;
-                    height: 36px;
-                    y: 2px;
-                    background: #e4e4e4;
-                    if v.has-thumb: Image { source: v.thumb; width: parent.width; height: parent.height; image-fit: cover; }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    Text { text: v.title; overflow: elide; }
-                    Text { text: v.id + "  " + v.status; color: #777; font-size: 11px; }
-                }
-                Text { width: 70px; text: v.visibility; vertical-alignment: center; }
-                Text { width: 60px; text: v.duration; vertical-alignment: center; }
-                Text { width: 70px; text: v.views; vertical-alignment: center; }
-                Text { width: 90px; text: v.published; vertical-alignment: center; }
             }
         }
     }

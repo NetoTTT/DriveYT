@@ -9,6 +9,9 @@ export component UploadQueue inherits Panel {
     in property <bool> paused;
     in property <string> pause-reason;
     in property <bool> delete-default;
+    in property <bool> file-hover;
+    out property <int> visibility: vis.current-index;
+    out property <bool> delete-local: del.checked;
     callback pause-queue();
     callback resume-queue();
     callback pick-files(int, bool);
@@ -24,6 +27,13 @@ export component UploadQueue inherits Panel {
         spacing: 4px;
         Button { text: "Add files"; clicked => { root.pick-files(vis.current-index, del.checked); } }
         Button { text: "Add folder"; clicked => { root.pick-folder(vis.current-index, del.checked); } }
+    }
+    Rectangle {
+        height: 28px;
+        border-width: 1px;
+        border-color: root.file-hover ? #36c : #bbb;
+        background: root.file-hover ? #dde8ff : transparent;
+        Text { text: root.file-hover ? "Drop to queue into the current folder" : "Or drag video files/folders onto the window"; color: #555; font-size: 11px; }
     }
     Text { text: root.summary; color: #555; font-size: 11px; }
     if root.paused: Rectangle {

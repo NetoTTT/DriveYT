@@ -38,6 +38,12 @@ export component MainWindow inherits Window {
     in property <ConnectionInfo> connection;
     in property <string> active-mode;
     in property <string> launch-preview;
+    in property <bool> file-hover;
+    in property <data-transfer> drag-data;
+    out property <int> upload-visibility <=> queue.visibility;
+    out property <bool> upload-delete <=> queue.delete-local;
+    callback drag-video <=> list.drag-video;
+    callback drop-on-folder <=> sidebar.drop-on-folder;
 
     callback save-settings(SettingsData);
     callback check-connection();
@@ -115,12 +121,13 @@ export component MainWindow inherits Window {
                 page-all-checked: root.page-all-checked;
                 folder-names: root.folder-names;
                 in-folder: root.selected-folder >= 0;
+                drag-data: root.drag-data;
             }
             VerticalLayout {
                 width: 320px;
                 spacing: 8px;
                 editor := DetailsEditor { details: root.details; has-selection: root.has-selection; }
-                queue := UploadQueue { vertical-stretch: 1; jobs: root.jobs; summary: root.queue-summary; paused: root.queue-paused; pause-reason: root.queue-pause-reason; delete-default: root.settings.delete-local-default; }
+                queue := UploadQueue { vertical-stretch: 1; file-hover: root.file-hover; jobs: root.jobs; summary: root.queue-summary; paused: root.queue-paused; pause-reason: root.queue-pause-reason; delete-default: root.settings.delete-local-default; }
             }
         }
         Text { text: root.status-text; color: #555; }
