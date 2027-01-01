@@ -7,9 +7,9 @@ import { SettingsPage } from "pages/settings.slint";
 import { Theme } from "theme.slint";
 import { MonoLabel, NavTab } from "components/kit.slint";
 import { BulkEditDialog } from "components/bulk_edit_dialog.slint";
-import { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo } from "types.slint";
+import { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo, WatchItem, WatchFileItem } from "types.slint";
 
-export { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo }
+export { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo, WatchItem, WatchFileItem }
 
 export component MainWindow inherits Window {
     title: "DriveYT";
@@ -44,6 +44,11 @@ export component MainWindow inherits Window {
     in property <[string]> default-folder-names;
     in property <bool> queue-paused;
     in property <string> queue-pause-reason;
+    in property <string> upload-limit-text;
+    in property <[WatchItem]> watches;
+    in property <[WatchFileItem]> watch-files;
+    in-out property <int> uploads-tab: 0;
+    in-out property <int> watch-filter: 0;
     in property <VideoDetails> details;
     in property <bool> has-selection;
     in property <string> status-text;
@@ -104,7 +109,12 @@ export component MainWindow inherits Window {
     callback page-requested <=> list.page-requested;
     callback refresh <=> list.refresh;
     callback pick-files(int, bool);
-    callback pick-folder(int, bool);
+    callback add-watch();
+    callback uploads-tab-changed(int);
+    callback save-watch(int, int, bool, bool, bool, int);
+    callback set-watch-paused(int, bool);
+    callback remove-watch(int);
+    callback watch-filter-changed(int);
     callback retry-job(int);
     callback cancel-job(int);
     callback save-job(int, string, string, int, int);
@@ -241,7 +251,17 @@ export component MainWindow inherits Window {
                     pause-queue => { root.pause-queue(); }
                     resume-queue => { root.resume-queue(); }
                     pick-files(v, d) => { root.pick-files(v, d); }
-                    pick-folder(v, d) => { root.pick-folder(v, d); }
+                    limit-text: root.upload-limit-text;
+                    watches: root.watches;
+                    watch-files: root.watch-files;
+                    tab <=> root.uploads-tab;
+                    watch-filter <=> root.watch-filter;
+                    tab-changed(i) => { root.uploads-tab-changed(i); }
+                    add-watch => { root.add-watch(); }
+                    save-watch(a, b, c, d, e, f) => { root.save-watch(a, b, c, d, e, f); }
+                    set-watch-paused(id, p) => { root.set-watch-paused(id, p); }
+                    remove-watch(id) => { root.remove-watch(id); }
+                    watch-filter-changed(i) => { root.watch-filter-changed(i); }
                     retry(id) => { root.retry-job(id); }
                     cancel(id) => { root.cancel-job(id); }
                     clear-finished => { root.clear-finished(); }

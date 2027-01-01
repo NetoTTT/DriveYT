@@ -114,7 +114,38 @@ ALTER TABLE upload_jobs ADD COLUMN processing_started_at INTEGER;
 ALTER TABLE upload_jobs ADD COLUMN made_for_kids INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE videos ADD COLUMN made_for_kids INTEGER;
 "#,
+    r#"
+CREATE TABLE watched_folders (
+    id INTEGER PRIMARY KEY,
+    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+    parent_folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+    visibility TEXT NOT NULL,
+    made_for_kids INTEGER NOT NULL DEFAULT 0,
+    title_from_filename INTEGER NOT NULL DEFAULT 1,
+    delete_local_after INTEGER NOT NULL DEFAULT 0,
+    paused INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    UNIQUE (profile_id, path)
+);
+CREATE TABLE watch_files (
+    id INTEGER PRIMARY KEY,
+    watch_id INTEGER NOT NULL REFERENCES watched_folders(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    enqueued INTEGER NOT NULL DEFAULT 0,
+    job_id INTEGER,
+    video_id TEXT,
+    last_state TEXT,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (watch_id, rel_path)
+);
+"#,
 ];
+
+mod watch;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueuePause {

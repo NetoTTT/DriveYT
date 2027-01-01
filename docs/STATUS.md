@@ -16,6 +16,8 @@ DriveYT is a native desktop wrapper of YouTube Studio that makes a channel feel 
 - `StudioDriver` trait and `MockDriver` (uploads, processing, playlists, delete, thumbnails, session states, injected failures).
 - Audience: `made_for_kids` on jobs (default false, sent on every upload), cached per video, optional in `VideoMetadata`.
 - Bulk edit (`BulkEdit`: visibility, audience, add to folder) applied video by video through `set_metadata`, never through Studio's bulk-edit jobs; skips no-ops, halts on auth/limit/rate errors, emits `BulkProgress`.
+- Watched folders (`service/watch.rs`, `store/watch.rs`, migration 7): a watched local folder becomes a DriveYT folder and its subfolders nested DriveYT folders. Polled every 5 s by the app; a video file is enqueued once its size and mtime are unchanged between two scans. `watch_files` remembers rel_path + size + mtime per file, so nothing uploads twice, also across restarts and after finished jobs are cleared; a file that changes size/mtime later is uploaded again. Options per watch (visibility, made for kids, title from file name, delete local after verified, parent DriveYT folder) default from Settings. Pause, resume and remove (keeps files, folders and jobs). `watched_files` groups files as Waiting, Uploading, Uploaded on disk, Uploaded and removed.
+- Upload limit notice: `QueueSnapshot.upload_limit` (resume time, local cap vs YouTube). The limiter counts uploads per UTC day, so both the local cap and a YouTube-reported block resume at the next UTC midnight (or a later retry time on blocked jobs). YouTube's real reset window is unknown; this is an estimate.
 - `AppService` facade: video list and refresh, folders and counts, Unfiled view, breadcrumbs, playlist mirroring (link/unlink/resync), bulk ops, metadata and thumbnail edits, enqueue with job editing, queue snapshot and control, settings, connection polling, events.
 
 ### crates/studio (CDP driver)
@@ -66,4 +68,5 @@ See `docs/studio/unverified.md` for the guessed shapes.
 
 ## UI theme
 - The app front is themed from `crates/app/ui/theme.slint` (colors, spacing, borders, shadows, font sizes) and built from shared components in `crates/app/ui/components/kit.slint`, following the site art direction.
+- Control language: cards have a thin rule-colored frame; only buttons have the hard offset shadow; text inputs and selects are white fields with a thin border and a blue focus ring; options are pill segmented tracks; checkboxes show a check mark.
 - Fonts use system fallbacks (Bahnschrift, Segoe UI, Consolas). Bricolage Grotesque and IBM Plex Sans/Mono could be embedded later via `import "font.ttf";` in Slint.

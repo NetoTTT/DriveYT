@@ -5,6 +5,7 @@ pub type FolderId = i64;
 pub type JobId = i64;
 pub type ProfileId = i64;
 pub type Timestamp = i64;
+pub type WatchId = i64;
 
 macro_rules! str_enum {
     ($name:ident { $($variant:ident => $s:literal),+ $(,)? }) => {
@@ -153,6 +154,41 @@ pub struct NewUploadJob {
     pub folder_id: Option<FolderId>,
     pub delete_local_after: bool,
     pub local_duration_secs: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchOptions {
+    pub visibility: Visibility,
+    pub made_for_kids: bool,
+    pub title_from_filename: bool,
+    pub delete_local_after: bool,
+    /// DriveYT folder that holds the watched folder's own DriveYT folder; None is the root.
+    pub parent_folder_id: Option<FolderId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchedFolder {
+    pub id: WatchId,
+    pub profile_id: ProfileId,
+    pub path: String,
+    pub folder_id: Option<FolderId>,
+    pub options: WatchOptions,
+    pub paused: bool,
+    pub created_at: Timestamp,
+}
+
+/// A local file seen in a watched folder. `enqueued` is false while its size is not yet stable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchFile {
+    pub id: i64,
+    pub watch_id: WatchId,
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub enqueued: bool,
+    pub job_id: Option<JobId>,
+    pub video_id: Option<VideoId>,
+    pub last_state: Option<UploadState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

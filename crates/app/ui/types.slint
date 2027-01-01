@@ -79,3 +79,24 @@ export struct ConnectionInfo {
     state: int,
     text: string,
 }
+
+export struct WatchItem {
+    id: int,
+    name: string,
+    path: string,
+    paused: bool,
+    visibility-index: int,
+    made-for-kids: bool,
+    title-from-filename: bool,
+    delete-local: bool,
+    parent-index: int,
+    count-text: string,
+}
+
+export struct WatchFileItem {
+    name: string,
+    subfolder: string,
+    size-text: string,
+    status-text: string,
+    status-tone: int,
+}

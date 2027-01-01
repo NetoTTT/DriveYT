@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Button, Card, Check, LabeledIcon, MonoLabel, Notice, ProgressBar, SegmentedPicker, StatusChip } from "../components/kit.slint";
-import { JobItem } from "../types.slint";
+import { Button, Card, Check, Chip, LabeledIcon, MonoLabel, NavTab, Notice, ProgressBar, SegmentedPicker, Select, StatusChip } from "../components/kit.slint";
+import { JobItem, WatchItem, WatchFileItem } from "../types.slint";
 import { JobEditor } from "../components/job_editor.slint";
 
 component Counter inherits HorizontalLayout {
@@ -11,6 +11,79 @@ component Counter inherits HorizontalLayout {
     spacing: Theme.gap-xs;
     Text { text: root.value; font-family: Theme.font-display; font-size: Theme.font-xl; font-weight: 800; color: root.tone; vertical-alignment: center; }
     MonoLabel { text: root.label; }
+}
+
+component WatchPanel inherits VerticalLayout {
+    in property <WatchItem> watch;
+    in property <[WatchFileItem]> files;
+    in property <[string]> folder-names;
+    in-out property <int> file-filter;
+    callback save(int, int, bool, bool, bool, int);
+    callback set-paused(int, bool);
+    callback remove(int);
+    callback file-filter-changed(int);
+    spacing: Theme.gap-lg;
+
+    Card {
+        title: root.watch.name;
+        tab-color: Theme.green;
+        HorizontalLayout {
+            spacing: Theme.gap;
+            VerticalLayout { alignment: center; Chip { text: root.watch.paused ? "PAUSED" : "WATCHING"; tone: root.watch.paused ? Theme.yellow : Theme.green; text-color: root.watch.paused ? Theme.ink : Theme.on-accent; } }
+            MonoLabel { text: root.watch.path; color: Theme.ink; overflow: elide; horizontal-stretch: 1; }
+            if root.watch.paused: Button { text: "Resume watching"; primary: true; clicked => { root.set-paused(root.watch.id, false); } }
+            if !root.watch.paused: Button { text: "Pause watching"; clicked => { root.set-paused(root.watch.id, true); } }
+            Button { text: "Remove watch"; clicked => { root.remove(root.watch.id); } }
+        }
+        HorizontalLayout {
+            spacing: Theme.gap-lg;
+            vis := SegmentedPicker { model: ["Private", "Unlisted", "Public"]; current-index: root.watch.visibility-index; }
+            kids := Check { text: "Made for kids"; checked: root.watch.made-for-kids; }
+            tff := Check { text: "Title from file name"; checked: root.watch.title-from-filename; }
+            del := Check { text: "Delete local after verified"; checked: root.watch.delete-local; }
+        }
+        HorizontalLayout {
+            spacing: Theme.gap;
+            MonoLabel { text: "INSIDE"; }
+            target := Select { model: root.folder-names; current-index: root.watch.parent-index; preferred-width: 220px; horizontal-stretch: 0; }
+            Button { text: "Save options"; primary: true; clicked => { root.save(root.watch.id, vis.current-index, kids.checked, tff.checked, del.checked, target.current-index); } }
+            Rectangle { }
+        }
+        MonoLabel { text: "New videos here upload automatically. Subfolders become DriveYT folders. Removing the watch keeps your files."; wrap: word-wrap; }
+    }
+
+    Card {
+        vertical-stretch: 1;
+        title: "Files";
+        tab-color: Theme.manila;
+        HorizontalLayout {
+            SegmentedPicker {
+                model: ["All", "Waiting", "Uploading", "Uploaded, on disk", "Uploaded, removed"];
+                current-index <=> root.file-filter;
+                selected(i) => { root.file-filter-changed(i); }
+            }
+            Rectangle { }
+            MonoLabel { text: root.watch.count-text; }
+        }
+        Rectangle { height: 1px; background: Theme.rule; }
+        if root.files.length == 0: MonoLabel { text: "No video files here"; vertical-stretch: 1; horizontal-alignment: center; }
+        if root.files.length > 0: ListView {
+            vertical-stretch: 1;
+            for f in root.files: Rectangle {
+                height: 32px;
+                Rectangle { x: 6px; width: parent.width - 12px; y: parent.height - 1px; height: 1px; background: Theme.rule; }
+                HorizontalLayout {
+                    padding-left: Theme.gap;
+                    padding-right: Theme.gap-lg;
+                    spacing: Theme.gap;
+                    VerticalLayout { alignment: center; StatusChip { text: f.status-text; status-tone: f.status-tone; } }
+                    if f.subfolder != "": MonoLabel { text: f.subfolder + "/"; }
+                    Text { text: f.name; font-weight: 600; color: Theme.ink; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                    MonoLabel { text: f.size-text; }
+                }
+            }
+        }
+    }
 }
 
 export component UploadsPage inherits VerticalLayout {
@@ -30,135 +103,182 @@ export component UploadsPage inherits VerticalLayout {
     in-out property <bool> title-from-filename;
     in-out property <bool> made-for-kids;
     in-out property <int> editing-id: -1;
+    in property <string> limit-text;
+    in property <[WatchItem]> watches;
+    in property <[WatchFileItem]> watch-files;
+    in-out property <int> tab: 0;
+    in-out property <int> watch-filter: 0;
+    callback tab-changed(int);
+    callback add-watch();
+    callback save-watch(int, int, bool, bool, bool, int);
+    callback set-watch-paused(int, bool);
+    callback remove-watch(int);
+    callback watch-filter-changed(int);
     callback filter-changed(int);
     callback save-job(int, string, string, int, int);
     callback pause-queue();
     callback resume-queue();
     callback pick-files(int, bool);
-    callback pick-folder(int, bool);
     callback retry(int);
     callback cancel(int);
     callback clear-finished();
     callback unblock();
 
-    spacing: Theme.gap-lg;
+    spacing: 0;
 
-    Card {
-        title: "Add videos";
-        tab-color: Theme.yellow;
-        Rectangle {
-            height: 120px;
-            border-width: Theme.border;
-            border-color: root.file-hover ? Theme.green : Theme.line;
-            background: root.file-hover ? Theme.drop-target : Theme.paper-2;
-            VerticalLayout {
-                alignment: center;
-                spacing: Theme.gap;
-                Text {
-                    text: root.file-hover ? "Drop to queue" : "Drop video files or folders anywhere on the window";
-                    font-family: Theme.font-display;
-                    font-size: Theme.font-lg;
-                    font-weight: 700;
-                    color: Theme.ink;
-                    horizontal-alignment: center;
-                }
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: Theme.gap;
-                    Button { text: "Add files"; primary: true; clicked => { root.pick-files(root.visibility, root.delete-local); } }
-                    Button { text: "Add folder"; clicked => { root.pick-folder(root.visibility, root.delete-local); } }
-                }
-                MonoLabel { text: root.target-text; horizontal-alignment: center; }
-            }
+    HorizontalLayout {
+        spacing: Theme.gap-xs;
+        alignment: start;
+        NavTab { text: "Queue"; active: root.tab == 0; clicked => { root.tab = 0; root.tab-changed(0); } }
+        for w[i] in root.watches: NavTab {
+            text: w.name;
+            active: root.tab == i + 1;
+            clicked => { root.tab = i + 1; root.tab-changed(i + 1); }
         }
-        HorizontalLayout {
-            spacing: Theme.gap-lg;
-            MonoLabel { text: "NEW FILES"; }
-            SegmentedPicker {
-                model: ["Private", "Unlisted", "Public"];
-                current-index <=> root.visibility;
-            }
-            Check { text: "Made for kids"; checked <=> root.made-for-kids; }
-            Check { text: "Title from file name"; checked <=> root.title-from-filename; }
-            Check { text: "Delete local after verified"; checked <=> root.delete-local; }
-            Rectangle { }
+        NavTab { text: "+"; clicked => { root.add-watch(); } }
+    }
+    Rectangle { height: Theme.gap-lg; }
+
+    if root.limit-text != "": VerticalLayout {
+        padding-bottom: Theme.gap-lg;
+        Notice {
+            tone: Theme.yellow;
+            Text { text: root.limit-text; color: Theme.ink; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
         }
     }
 
-    Card {
+    if root.tab > 0: WatchPanel {
         vertical-stretch: 1;
-        title: "Queue";
-        tab-color: Theme.red;
-        HorizontalLayout {
-            spacing: Theme.gap-lg * 2;
-            Counter { label: "active"; value: root.count-active; tone: Theme.blue; }
-            Counter { label: "done"; value: root.count-done; tone: Theme.green; }
-            Counter { label: "failed"; value: root.count-failed; tone: Theme.red; }
-            Counter { label: "blocked"; value: root.count-blocked; }
-            Rectangle { }
-            HorizontalLayout {
-                spacing: Theme.gap-sm;
-                alignment: end;
+        watch: root.watches[root.tab - 1];
+        files: root.watch-files;
+        folder-names: root.folder-names;
+        file-filter <=> root.watch-filter;
+        save(a, b, c, d, e, f) => { root.save-watch(a, b, c, d, e, f); }
+        set-paused(id, p) => { root.set-watch-paused(id, p); }
+        remove(id) => { root.remove-watch(id); }
+        file-filter-changed(i) => { root.watch-filter-changed(i); }
+    }
+
+    if root.tab == 0: VerticalLayout {
+        vertical-stretch: 1;
+        spacing: Theme.gap-lg;
+        Card {
+            title: "Add videos";
+            tab-color: Theme.yellow;
+            Rectangle {
+                height: 120px;
+                border-width: Theme.border;
+                border-color: root.file-hover ? Theme.green : Theme.line;
+                background: root.file-hover ? Theme.drop-target : Theme.paper-2;
                 VerticalLayout {
                     alignment: center;
-                    if root.paused: Button { text: "Resume"; primary: true; clicked => { root.resume-queue(); } }
-                    if !root.paused: Button { text: "Pause"; clicked => { root.pause-queue(); } }
+                    spacing: Theme.gap;
+                    Text {
+                        text: root.file-hover ? "Drop to queue" : "Drop video files to queue them, or folders to watch them";
+                        font-family: Theme.font-display;
+                        font-size: Theme.font-lg;
+                        font-weight: 700;
+                        color: Theme.ink;
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: Theme.gap;
+                        Button { text: "Add files"; primary: true; clicked => { root.pick-files(root.visibility, root.delete-local); } }
+                        Button { text: "Watch a folder"; clicked => { root.add-watch(); } }
+                    }
+                    MonoLabel { text: root.target-text; horizontal-alignment: center; }
                 }
-                VerticalLayout { alignment: center; Button { text: "Unblock"; enabled: root.count-blocked > 0; clicked => { root.unblock(); } } }
-                VerticalLayout { alignment: center; Button { text: "Clear done"; enabled: root.count-done > 0; clicked => { root.clear-finished(); } } }
+            }
+            HorizontalLayout {
+                spacing: Theme.gap-lg;
+                MonoLabel { text: "NEW FILES"; }
+                SegmentedPicker {
+                    model: ["Private", "Unlisted", "Public"];
+                    current-index <=> root.visibility;
+                }
+                Check { text: "Made for kids"; checked <=> root.made-for-kids; }
+                Check { text: "Title from file name"; checked <=> root.title-from-filename; }
+                Check { text: "Delete local after verified"; checked <=> root.delete-local; }
+                Rectangle { }
             }
         }
-        if root.paused: Notice {
-            tone: Theme.red;
-            Text { text: "Paused: " + root.pause-reason; color: Theme.on-accent; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-        }
-        HorizontalLayout {
-            SegmentedPicker {
-                model: ["All", "Active", "Done", "Failed"];
-                current-index <=> root.filter;
-                selected(i) => { root.filter-changed(i); }
-            }
-            Rectangle { }
-        }
-        Rectangle { height: 1px; background: Theme.rule; }
-        if root.jobs.length == 0: MonoLabel { text: "Nothing here yet"; vertical-stretch: 1; horizontal-alignment: center; }
-        if root.jobs.length > 0: ListView {
+
+        Card {
             vertical-stretch: 1;
-            for j in root.jobs: Rectangle {
-                height: row.preferred-height;
-                background: root.editing-id == j.id ? Theme.paper-2 : row-ta.has-hover ? Theme.hover : transparent;
-                row-ta := TouchArea { }
-                Rectangle { x: 6px; width: parent.width - 12px; y: parent.height - 1px; height: 1px; background: Theme.rule; }
-                row := VerticalLayout {
-                    padding: Theme.gap;
-                    padding-right: Theme.gap-lg;
-                    spacing: Theme.gap-xs;
-                    HorizontalLayout {
-                        spacing: Theme.gap;
-                        VerticalLayout { alignment: center; StatusChip { text: j.status-text; status-tone: j.status-tone; } }
-                        Text { text: j.file-name; font-weight: 700; color: Theme.ink; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
-                        MonoLabel { text: j.size-text; }
-                        if j.can-edit: LabeledIcon { glyph: "e"; tip: "Edit"; clicked => { root.editing-id = root.editing-id == j.id ? -1 : j.id; } }
-                        if j.can-retry: LabeledIcon { glyph: "r"; tip: "Retry"; clicked => { root.retry(j.id); } }
-                        if j.can-cancel: LabeledIcon { glyph: "x"; tip: "Cancel"; clicked => { root.cancel(j.id); } }
+            title: "Queue";
+            tab-color: Theme.red;
+            HorizontalLayout {
+                spacing: Theme.gap-lg * 2;
+                Counter { label: "active"; value: root.count-active; tone: Theme.blue; }
+                Counter { label: "done"; value: root.count-done; tone: Theme.green; }
+                Counter { label: "failed"; value: root.count-failed; tone: Theme.red; }
+                Counter { label: "blocked"; value: root.count-blocked; }
+                Rectangle { }
+                HorizontalLayout {
+                    spacing: Theme.gap-sm;
+                    alignment: end;
+                    VerticalLayout {
+                        alignment: center;
+                        if root.paused: Button { text: "Resume"; primary: true; clicked => { root.resume-queue(); } }
+                        if !root.paused: Button { text: "Pause"; clicked => { root.pause-queue(); } }
                     }
-                    HorizontalLayout {
-                        spacing: Theme.gap;
-                        Text { text: j.title; color: Theme.ink-2; overflow: elide; horizontal-stretch: 1; font-size: Theme.font-sm; vertical-alignment: center; }
-                        MonoLabel { text: j.folder-name + "  " + j.visibility-text + "  " + j.audience-text; font-size: Theme.font-xs; }
-                    }
-                    if j.show-progress: HorizontalLayout {
-                        spacing: Theme.gap;
-                        VerticalLayout { alignment: center; horizontal-stretch: 1; ProgressBar { progress: j.progress; } }
-                        MonoLabel { text: j.percent-text; min-width: 36px; horizontal-alignment: right; }
-                        MonoLabel { text: j.speed-text; }
-                    }
-                    if j.error != "": Text { text: j.error; color: Theme.red; wrap: word-wrap; font-size: Theme.font-sm; }
-                    if root.editing-id == j.id && j.can-edit: JobEditor {
-                        job: j;
-                        folder-names: root.folder-names;
-                        save(title, description, vis, folder) => { root.save-job(j.id, title, description, vis, folder); root.editing-id = -1; }
-                        close => { root.editing-id = -1; }
+                    VerticalLayout { alignment: center; Button { text: "Unblock"; enabled: root.count-blocked > 0; clicked => { root.unblock(); } } }
+                    VerticalLayout { alignment: center; Button { text: "Clear done"; enabled: root.count-done > 0; clicked => { root.clear-finished(); } } }
+                }
+            }
+            if root.paused: Notice {
+                tone: Theme.red;
+                Text { text: "Paused: " + root.pause-reason; color: Theme.on-accent; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+            }
+            HorizontalLayout {
+                SegmentedPicker {
+                    model: ["All", "Active", "Done", "Failed"];
+                    current-index <=> root.filter;
+                    selected(i) => { root.filter-changed(i); }
+                }
+                Rectangle { }
+            }
+            Rectangle { height: 1px; background: Theme.rule; }
+            if root.jobs.length == 0: MonoLabel { text: "Nothing here yet"; vertical-stretch: 1; horizontal-alignment: center; }
+            if root.jobs.length > 0: ListView {
+                vertical-stretch: 1;
+                for j in root.jobs: Rectangle {
+                    height: row.preferred-height;
+                    background: root.editing-id == j.id ? Theme.paper-2 : row-ta.has-hover ? Theme.hover : transparent;
+                    row-ta := TouchArea { }
+                    Rectangle { x: 6px; width: parent.width - 12px; y: parent.height - 1px; height: 1px; background: Theme.rule; }
+                    row := VerticalLayout {
+                        padding: Theme.gap;
+                        padding-right: Theme.gap-lg;
+                        spacing: Theme.gap-xs;
+                        HorizontalLayout {
+                            spacing: Theme.gap;
+                            VerticalLayout { alignment: center; StatusChip { text: j.status-text; status-tone: j.status-tone; } }
+                            Text { text: j.file-name; font-weight: 700; color: Theme.ink; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                            MonoLabel { text: j.size-text; }
+                            if j.can-edit: LabeledIcon { glyph: "e"; tip: "Edit"; clicked => { root.editing-id = root.editing-id == j.id ? -1 : j.id; } }
+                            if j.can-retry: LabeledIcon { glyph: "r"; tip: "Retry"; clicked => { root.retry(j.id); } }
+                            if j.can-cancel: LabeledIcon { glyph: "x"; tip: "Cancel"; clicked => { root.cancel(j.id); } }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.gap;
+                            Text { text: j.title; color: Theme.ink-2; overflow: elide; horizontal-stretch: 1; font-size: Theme.font-sm; vertical-alignment: center; }
+                            MonoLabel { text: j.folder-name + "  " + j.visibility-text + "  " + j.audience-text; font-size: Theme.font-xs; }
+                        }
+                        if j.show-progress: HorizontalLayout {
+                            spacing: Theme.gap;
+                            VerticalLayout { alignment: center; horizontal-stretch: 1; ProgressBar { progress: j.progress; } }
+                            MonoLabel { text: j.percent-text; min-width: 36px; horizontal-alignment: right; }
+                            MonoLabel { text: j.speed-text; }
+                        }
+                        if j.error != "": Text { text: j.error; color: Theme.red; wrap: word-wrap; font-size: Theme.font-sm; }
+                        if root.editing-id == j.id && j.can-edit: JobEditor {
+                            job: j;
+                            folder-names: root.folder-names;
+                            save(title, description, vis, folder) => { root.save-job(j.id, title, description, vis, folder); root.editing-id = -1; }
+                            close => { root.editing-id = -1; }
+                        }
                     }
                 }
             }

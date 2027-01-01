@@ -19,7 +19,9 @@ use crate::store::{Store, VideoQuery, VideoSort};
 use crate::thumbnails::{ThumbnailCache, load_thumbnail};
 
 mod bulk;
+mod watch;
 pub use bulk::{BulkEdit, BulkItemResult, BulkReport};
+pub use watch::{WatchFileRow, WatchFileStatus};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "avi", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "3gp", "ts", "mts",
@@ -165,6 +167,15 @@ pub struct QueueSnapshot {
     pub paused: bool,
     pub pause_reason: Option<String>,
     pub consecutive_failures: u32,
+    pub upload_limit: Option<UploadLimit>,
+}
+
+/// Uploads are held by a daily limit until `resume_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadLimit {
+    pub resume_at: Timestamp,
+    /// True when YouTube reported the limit, false for the local daily cap.
+    pub reported_by_youtube: bool,
 }
 
 pub fn format_duration(secs: Option<u64>) -> String {
@@ -1115,23 +1126,7 @@ impl AppService {
                 report.skipped.push((path, e.to_string()));
                 continue;
             }
-            let job = self.with_store(|s| {
-                s.create_job(&NewUploadJob {
-                    profile_id: self.profile,
-                    path: path.clone(),
-                    title: if opts.title_from_filename {
-                        title_from_filename(&file)
-                    } else {
-                        title_from_path(&file)
-                    },
-                    description: opts.description.clone(),
-                    visibility: opts.visibility,
-                    made_for_kids: opts.made_for_kids,
-                    folder_id: opts.folder_id,
-                    delete_local_after: opts.delete_local_after,
-                    local_duration_secs: self.probe.duration_secs(&path),
-                })
-            })?;
+            let job = self.with_store(|s| self.create_upload_job(s, &file, opts))?;
             active.insert(path);
             report.added.push(job.id);
         }
@@ -1139,6 +1134,30 @@ impl AppService {
             self.emit(ServiceEvent::QueueChanged);
         }
         Ok(report)
+    }
+
+    fn create_upload_job(
+        &self,
+        s: &Store,
+        file: &Path,
+        opts: &EnqueueOptions,
+    ) -> CoreResult<UploadJob> {
+        let path = file.to_string_lossy().into_owned();
+        s.create_job(&NewUploadJob {
+            profile_id: self.profile,
+            title: if opts.title_from_filename {
+                title_from_filename(file)
+            } else {
+                title_from_path(file)
+            },
+            description: opts.description.clone(),
+            visibility: opts.visibility,
+            made_for_kids: opts.made_for_kids,
+            folder_id: opts.folder_id,
+            delete_local_after: opts.delete_local_after,
+            local_duration_secs: self.probe.duration_secs(&path),
+            path,
+        })
     }
 
     pub fn job(&self, id: JobId) -> CoreResult<JobRow> {
@@ -1249,7 +1268,39 @@ impl AppService {
         snap.paused = b.paused;
         snap.pause_reason = b.reason;
         snap.consecutive_failures = b.consecutive_failures;
+        snap.upload_limit = self.upload_limit(&jobs);
         Ok(snap)
+    }
+
+    /// The limiter counts uploads per UTC day: the local cap frees at the next UTC midnight and
+    /// a YouTube-reported limit blocks until then too. Blocked jobs may carry a later retry time.
+    fn upload_limit(&self, jobs: &[UploadJob]) -> Option<UploadLimit> {
+        let now = self.clock.now();
+        let daily = self.limiter.daily_status(now);
+        let job_retry = jobs
+            .iter()
+            .filter(|j| j.state == UploadState::BlockedLimit && j.next_attempt_at > now)
+            .map(|j| j.next_attempt_at)
+            .max();
+        if let Some(t) = daily.blocked_until {
+            return Some(UploadLimit {
+                resume_at: job_retry.map_or(t, |r| r.max(t)),
+                reported_by_youtube: true,
+            });
+        }
+        if let Some(t) = job_retry {
+            return Some(UploadLimit {
+                resume_at: t,
+                reported_by_youtube: true,
+            });
+        }
+        match daily.limit {
+            Some(max) if daily.used >= max => Some(UploadLimit {
+                resume_at: crate::rate_limit::next_day_start(now),
+                reported_by_youtube: false,
+            }),
+            _ => None,
+        }
     }
 
     /// Runs one queue step, files created videos into their folders and notifies subscribers.
@@ -1366,7 +1417,13 @@ mod tests {
         pub(super) svc: AppService,
         pub(super) driver: Arc<MockDriver>,
         clock: Arc<TestClock>,
-        dir: PathBuf,
+        pub(super) dir: PathBuf,
+    }
+
+    impl Env {
+        pub(super) fn now(&self) -> Timestamp {
+            self.clock.now()
+        }
     }
 
     impl Drop for Env {

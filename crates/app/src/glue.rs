@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use driveyt_core::driver::VideoMetadata;
-use driveyt_core::models::{UploadState, Visibility};
+use driveyt_core::models::{UploadState, Visibility, WatchOptions};
 use driveyt_core::viewmodel::{self as vm, DropAction, date_text, visibility_at, visibility_index};
 use driveyt_core::{
     AppService, BulkReport, CoreResult, EnqueueOptions, JobEdit, PlaylistLink, ServiceEvent,
@@ -20,7 +20,7 @@ use driveyt_studio::{ChromeLaunch, find_chrome};
 
 use crate::{
     ConnectionInfo, CrumbItem, FolderItem, JobItem, MainWindow, SettingsData, VideoDetails,
-    VideoItem,
+    VideoItem, WatchFileItem, WatchItem,
 };
 
 pub struct AppInfo {
@@ -29,6 +29,7 @@ pub struct AppInfo {
 }
 
 const MIB: u64 = 1024 * 1024;
+const WATCH_SCAN_INTERVAL: Duration = Duration::from_secs(5);
 
 fn settings_to_ui(s: &Settings, folder_ids: &[i64]) -> SettingsData {
     SettingsData {
@@ -138,6 +139,8 @@ struct UiState {
     speed: vm::SpeedTracker,
     edit_ids: Vec<String>,
     edit_from_selection: bool,
+    watch_ids: Vec<i64>,
+    watch_filter: i32,
 }
 
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -515,6 +518,15 @@ impl Ctx {
         w.set_count_blocked(snap.blocked as i32);
         w.set_queue_paused(snap.paused);
         w.set_queue_pause_reason(snap.pause_reason.clone().unwrap_or_default().into());
+        let offset = i64::from(chrono::Local::now().offset().local_minus_utc());
+        let clock_now = chrono::Utc::now().timestamp();
+        w.set_upload_limit_text(
+            snap.upload_limit
+                .map(|l| vm::upload_limit_message(&l, clock_now, offset))
+                .unwrap_or_default()
+                .into(),
+        );
+        self.load_watches();
         let now = self.started.elapsed().as_secs_f64();
         let mut st = self.state.borrow_mut();
         let st = &mut *st;
@@ -581,6 +593,99 @@ impl Ctx {
         w.set_jobs(model(items));
     }
 
+    fn load_watches(&self) {
+        let Some(w) = self.ui() else { return };
+        let Some(watches) = self.report(self.service.watched_folders()) else {
+            return;
+        };
+        let folder_ids = self.state.borrow().folder_ids.clone();
+        let mut items = Vec::new();
+        let mut files_of_current = Vec::new();
+        let tab = w.get_uploads_tab();
+        if tab as usize > watches.len() {
+            w.set_uploads_tab(0);
+        }
+        let filter = self.state.borrow().watch_filter;
+        for (i, wf) in watches.iter().enumerate() {
+            let files = if i as i32 + 1 == w.get_uploads_tab() {
+                self.service.watched_files(wf.id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let waiting = files
+                .iter()
+                .filter(|f| f.status == driveyt_core::WatchFileStatus::Waiting)
+                .count();
+            let name = Path::new(&wf.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| wf.path.clone());
+            items.push(WatchItem {
+                id: wf.id as i32,
+                name: name.into(),
+                path: wf.path.clone().into(),
+                paused: wf.paused,
+                visibility_index: visibility_index(wf.options.visibility),
+                made_for_kids: wf.options.made_for_kids,
+                title_from_filename: wf.options.title_from_filename,
+                delete_local: wf.options.delete_local_after,
+                parent_index: vm::job_folder_index(&folder_ids, wf.options.parent_folder_id),
+                count_text: format!("{} files, {waiting} waiting", files.len()).into(),
+            });
+            if i as i32 + 1 == w.get_uploads_tab() {
+                files_of_current = files
+                    .into_iter()
+                    .filter(|f| vm::watch_file_matches(f, filter))
+                    .map(|f| {
+                        let (text, tone) = vm::watch_file_status(&f);
+                        WatchFileItem {
+                            name: f.file_name.into(),
+                            subfolder: f.subfolder.into(),
+                            size_text: vm::size_text(Some(f.size)).into(),
+                            status_text: text.into(),
+                            status_tone: tone,
+                        }
+                    })
+                    .collect();
+            }
+        }
+        self.state.borrow_mut().watch_ids = watches.iter().map(|w| w.id).collect();
+        w.set_watches(model(items));
+        w.set_watch_files(model(files_of_current));
+    }
+
+    fn add_watches(&self, dirs: Vec<PathBuf>) {
+        let Some(opts) = self.report(self.service.default_watch_options()) else {
+            return;
+        };
+        let mut added = 0;
+        for d in dirs {
+            if self
+                .report(self.service.add_watched_folder(&d, opts.clone()))
+                .is_some()
+            {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            let n = self.state.borrow().watch_ids.len();
+            self.load_watches();
+            let total = self.state.borrow().watch_ids.len();
+            if let Some(w) = self.ui()
+                && total > n
+            {
+                w.set_uploads_tab(total as i32);
+            }
+            self.load_watches();
+            let _ = self.service.scan_watched_folders();
+            self.status(format!("Watching {added} folder(s)"));
+        }
+    }
+
+    fn watch_id(&self, id: i32) -> i64 {
+        id as i64
+    }
+
     fn prune_selection(&self) {
         let (checked, selected) = {
             let s = self.state.borrow();
@@ -645,13 +750,14 @@ impl Ctx {
         let files = std::mem::take(&mut self.state.borrow_mut().dropped_files);
         let Some(w) = self.ui() else { return };
         w.set_file_hover(false);
-        let recursive = vm::batch_is_recursive(&files, Path::is_dir);
+        let (dirs, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| p.is_dir());
         self.enqueue(
             files,
             w.get_upload_visibility(),
             w.get_upload_delete(),
-            recursive,
+            false,
         );
+        self.add_watches(dirs);
     }
 
     fn enqueue(&self, paths: Vec<PathBuf>, vis: i32, delete_local: bool, recursive: bool) {
@@ -1125,9 +1231,50 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
             .unwrap_or_default();
         with_ctx(|c| c.enqueue(files, vis, del, false));
     });
-    window.on_pick_folder(|vis, del| {
+    window.on_add_watch(|| {
         let dirs = rfd::FileDialog::new().pick_folders().unwrap_or_default();
-        with_ctx(|c| c.enqueue(dirs, vis, del, true));
+        with_ctx(|c| c.add_watches(dirs));
+    });
+    window.on_uploads_tab_changed(|_| with_ctx(|c| c.load_watches()));
+    window.on_watch_filter_changed(|i| {
+        with_ctx(|c| {
+            c.state.borrow_mut().watch_filter = i;
+            c.load_watches();
+        })
+    });
+    window.on_save_watch(|id, vis, kids, tff, del, parent| {
+        with_ctx(|c| {
+            let parent_folder_id = vm::job_folder_at(&c.state.borrow().folder_ids, parent);
+            let opts = WatchOptions {
+                visibility: visibility_at(vis),
+                made_for_kids: kids,
+                title_from_filename: tff,
+                delete_local_after: del,
+                parent_folder_id,
+            };
+            if c.report(c.service.update_watched_folder(c.watch_id(id), opts))
+                .is_some()
+            {
+                c.status("Watch options saved");
+            }
+        })
+    });
+    window.on_set_watch_paused(|id, paused| {
+        with_ctx(|c| {
+            let _ = c.report(c.service.set_watch_paused(c.watch_id(id), paused));
+        })
+    });
+    window.on_remove_watch(|id| {
+        with_ctx(|c| {
+            if let Some(w) = c.ui() {
+                w.set_uploads_tab(0);
+            }
+            if c.report(c.service.remove_watched_folder(c.watch_id(id)))
+                .is_some()
+            {
+                c.status("Stopped watching; files were kept");
+            }
+        })
     });
     window.on_retry_job(|id| {
         with_ctx(|c| {
@@ -1231,7 +1378,13 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
 
     let svc = service.clone();
     rt.spawn(async move {
+        let mut last_scan = std::time::Instant::now() - WATCH_SCAN_INTERVAL;
         loop {
+            if last_scan.elapsed() >= WATCH_SCAN_INTERVAL {
+                last_scan = std::time::Instant::now();
+                let s = svc.clone();
+                let _ = tokio::task::spawn_blocking(move || s.scan_watched_folders()).await;
+            }
             let worked = svc.run_queue_tick().await.unwrap_or(0);
             svc.poll_connection().await;
             let delay = if worked > 0 { 100 } else { 1000 };

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::models::{UploadState, Visibility};
-use crate::service::{BulkEdit, BulkReport, JobRow};
+use crate::service::{BulkEdit, BulkReport, JobRow, UploadLimit, WatchFileRow, WatchFileStatus};
 use crate::store::VideoSort;
 
 pub const VISIBILITIES: [Visibility; 3] = [
@@ -284,6 +284,50 @@ pub fn job_status(state: UploadState) -> (&'static str, i32) {
     }
 }
 
+/// `utc_offset_secs` is the local offset used to show the resume time as a clock time.
+pub fn upload_limit_message(limit: &UploadLimit, now: i64, utc_offset_secs: i64) -> String {
+    let local = (limit.resume_at + utc_offset_secs).rem_euclid(86_400);
+    let left = (limit.resume_at - now).max(0);
+    let wait = if left >= 3600 {
+        format!("{}h {:02}m", left / 3600, (left / 60) % 60)
+    } else {
+        format!("{}m", (left + 59) / 60)
+    };
+    let who = if limit.reported_by_youtube {
+        "YouTube's daily upload limit reached"
+    } else {
+        "Daily upload limit reached"
+    };
+    format!(
+        "{who}. Uploads resume around {:02}:{:02} (in {wait}).",
+        local / 3600,
+        (local / 60) % 60
+    )
+}
+
+/// Watched file tab label and chip tone; filter 0 all, 1..=4 follow `WatchFileStatus` order.
+pub fn watch_file_status(row: &WatchFileRow) -> (&'static str, i32) {
+    match row.status {
+        WatchFileStatus::Waiting => ("Waiting", 0),
+        WatchFileStatus::Uploading => match row.job_state {
+            Some(s) => job_status(s),
+            None => ("Queued", 0),
+        },
+        WatchFileStatus::UploadedOnDisk => ("Uploaded", 2),
+        WatchFileStatus::UploadedRemoved => ("Uploaded, removed", 2),
+    }
+}
+
+pub fn watch_file_matches(row: &WatchFileRow, filter: i32) -> bool {
+    match filter {
+        1 => row.status == WatchFileStatus::Waiting,
+        2 => row.status == WatchFileStatus::Uploading,
+        3 => row.status == WatchFileStatus::UploadedOnDisk,
+        4 => row.status == WatchFileStatus::UploadedRemoved,
+        _ => true,
+    }
+}
+
 pub fn size_text(bytes: Option<u64>) -> String {
     let Some(b) = bytes else { return String::new() };
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -411,6 +455,23 @@ mod tests {
         assert!(!job_matches_filter(&job(UploadState::Failed, false), 1));
         assert_eq!(job_status(UploadState::MetadataSet), ("Processing", 1));
         assert_eq!(job_status(UploadState::BlockedAuth).0, "Blocked");
+    }
+
+    #[test]
+    fn upload_limit_text() {
+        let lim = UploadLimit {
+            resume_at: 86_400 * 10,
+            reported_by_youtube: false,
+        };
+        assert_eq!(
+            upload_limit_message(&lim, 86_400 * 10 - 5 * 3600 - 20 * 60, -3 * 3600),
+            "Daily upload limit reached. Uploads resume around 21:00 (in 5h 20m)."
+        );
+        let yt = UploadLimit {
+            reported_by_youtube: true,
+            ..lim
+        };
+        assert!(upload_limit_message(&yt, 86_400 * 10 - 90, 0).ends_with("00:00 (in 2m)."));
     }
 
     #[test]

@@ -24,8 +24,8 @@ pub use rate_limit::{
 };
 pub use service::{
     AppService, BulkItemResult, BulkReport, EnqueueOptions, EnqueueReport, JobEdit, JobRow,
-    MirrorReport, PlaylistLink, QueueSnapshot, ServiceEvent, VideoFilter, VideoListPage,
-    VideoListRequest, VideoRow,
+    MirrorReport, PlaylistLink, QueueSnapshot, ServiceEvent, UploadLimit, VideoFilter,
+    VideoListPage, VideoListRequest, VideoRow, WatchFileRow, WatchFileStatus,
 };
 pub use settings::{BackendMode, ConnectionStatus, Settings};
 pub use store::Store;
