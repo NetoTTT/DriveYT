@@ -132,6 +132,9 @@ pub trait StudioDriver: Send + Sync {
     fn is_live(&self) -> bool {
         false
     }
+
+    /// Changes the upload chunk size for subsequent chunks.
+    fn set_chunk_size(&self, _size: u64) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,7 +200,7 @@ struct MockState {
 #[derive(Debug)]
 pub struct MockDriver {
     pub videos: Vec<Video>,
-    pub chunk_size: u64,
+    pub chunk_size: std::sync::atomic::AtomicU64,
     pub polls_until_processed: u32,
     /// Pretend to be a real backend so connection checks run.
     pub live: bool,
@@ -210,7 +213,7 @@ impl Default for MockDriver {
     fn default() -> Self {
         Self {
             videos: Vec::new(),
-            chunk_size: 4,
+            chunk_size: 4.into(),
             polls_until_processed: 0,
             live: false,
             playlist_page_size: 0,
@@ -226,7 +229,7 @@ impl MockDriver {
     }
 
     pub fn with_chunk_size(mut self, size: u64) -> Self {
-        self.chunk_size = size;
+        self.chunk_size = size.into();
         self
     }
 
@@ -351,6 +354,11 @@ impl StudioDriver for MockDriver {
         self.live
     }
 
+    fn set_chunk_size(&self, size: u64) {
+        self.chunk_size
+            .store(size, std::sync::atomic::Ordering::Relaxed);
+    }
+
     async fn check_session(&self) -> CoreResult<String> {
         drop(self.enter(MockOp::Session)?);
         Ok("UCmock".into())
@@ -409,7 +417,8 @@ impl StudioDriver for MockDriver {
                 s.offset
             )));
         }
-        s.offset = (s.offset + self.chunk_size).min(s.total);
+        s.offset =
+            (s.offset + self.chunk_size.load(std::sync::atomic::Ordering::Relaxed)).min(s.total);
         finish(&mut st, session, self.polls_until_processed)
     }
 

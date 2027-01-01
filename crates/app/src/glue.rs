@@ -219,9 +219,9 @@ impl Ctx {
         if let Some(restart) = self.report(self.service.save_settings(&s)) {
             self.load_settings();
             self.status(if restart {
-                "Settings saved; restart DriveYT to apply mode, connection and queue changes"
+                "Settings saved; restart DriveYT to apply mode and connection changes"
             } else {
-                "Settings saved"
+                "Settings saved and applied"
             });
         }
     }
@@ -501,6 +501,11 @@ impl Ctx {
                 self.load_videos();
             }
             ServiceEvent::QueueChanged => self.load_queue(),
+            ServiceEvent::ConnectionChanged(st) => {
+                if let Some(w) = self.ui() {
+                    w.set_connection(connection_to_ui(&st));
+                }
+            }
             ServiceEvent::Error(e) => self.status(format!("Error: {e}")),
         }
     }
@@ -931,6 +936,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
     rt.spawn(async move {
         loop {
             let worked = svc.run_queue_tick().await.unwrap_or(0);
+            svc.poll_connection().await;
             let delay = if worked > 0 { 100 } else { 1000 };
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }

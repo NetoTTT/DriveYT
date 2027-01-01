@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use futures::future::join_all;
 
@@ -61,6 +61,8 @@ pub struct QueueConfig {
     pub rate_limits: RateLimits,
     /// Pauses the whole queue after this many consecutive job failures; 0 disables it.
     pub breaker_threshold: u32,
+    /// Upload chunk size pushed to the driver; None keeps the driver's own.
+    pub chunk_size: Option<u64>,
 }
 
 impl Default for QueueConfig {
@@ -75,6 +77,7 @@ impl Default for QueueConfig {
             deletion: DeletionPolicy::default(),
             rate_limits: RateLimits::default(),
             breaker_threshold: 3,
+            chunk_size: None,
         }
     }
 }
@@ -100,7 +103,7 @@ pub struct UploadQueue {
     driver: Arc<dyn StudioDriver>,
     fs: Arc<dyn LocalFs>,
     clock: Arc<dyn Clock>,
-    config: QueueConfig,
+    config: RwLock<QueueConfig>,
     in_flight: Mutex<HashSet<JobId>>,
     limiter: Arc<RateLimiter>,
     breaker: Mutex<Breaker>,
@@ -135,13 +138,16 @@ impl UploadQueue {
             .ok()
             .and_then(|s| s.load_queue_pause(profile).ok())
             .unwrap_or_default();
+        if let Some(size) = config.chunk_size {
+            driver.set_chunk_size(size);
+        }
         Self {
             profile,
             store,
             driver,
             fs,
             clock,
-            config,
+            config: RwLock::new(config),
             in_flight: Mutex::default(),
             limiter,
             breaker: Mutex::new(Breaker {
@@ -174,7 +180,7 @@ impl UploadQueue {
             paused: b.pause.paused,
             reason: b.pause.reason.clone(),
             consecutive_failures: b.consecutive,
-            threshold: self.config.breaker_threshold,
+            threshold: self.cfg().breaker_threshold,
         }
     }
 
@@ -206,7 +212,7 @@ impl UploadQueue {
     }
 
     fn record_failure(&self, msg: &str) -> CoreResult<()> {
-        let threshold = self.config.breaker_threshold;
+        let threshold = self.cfg().breaker_threshold;
         let trip = {
             let mut b = self.breaker();
             b.consecutive += 1;
@@ -272,8 +278,24 @@ impl UploadQueue {
         Ok(n)
     }
 
-    pub fn config(&self) -> &QueueConfig {
-        &self.config
+    pub fn config(&self) -> QueueConfig {
+        self.cfg().clone()
+    }
+
+    fn cfg(&self) -> std::sync::RwLockReadGuard<'_, QueueConfig> {
+        self.config.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Applies a new config to running and future jobs. Rate limits are kept as-is.
+    pub fn update_config(&self, mut config: QueueConfig) {
+        let mut cur = self.config.write().unwrap_or_else(|e| e.into_inner());
+        config.rate_limits = cur.rate_limits.clone();
+        if let Some(size) = config.chunk_size
+            && cur.chunk_size != Some(size)
+        {
+            self.driver.set_chunk_size(size);
+        }
+        *cur = config;
     }
 
     fn with_store<T>(&self, f: impl FnOnce(&Store) -> CoreResult<T>) -> CoreResult<T> {
@@ -301,7 +323,7 @@ impl UploadQueue {
     pub fn runnable_jobs(&self) -> CoreResult<Vec<UploadJob>> {
         let now = self.clock.now();
         let busy = self.in_flight.lock().unwrap().clone();
-        let free = self.config.max_concurrent.saturating_sub(busy.len());
+        let free = self.cfg().max_concurrent.saturating_sub(busy.len());
         let jobs = self.with_store(|s| s.list_jobs(self.profile, None))?;
         Ok(jobs
             .into_iter()
@@ -406,11 +428,11 @@ impl UploadQueue {
             | CoreError::Io(_)
             | CoreError::NotFound(_) => {
                 job.attempts += 1;
-                if job.attempts >= self.config.max_attempts {
+                if job.attempts >= self.cfg().max_attempts {
                     job.resume_state = Some(job.state);
                     job.state = UploadState::Failed;
                 } else {
-                    job.next_attempt_at = now + self.config.backoff(job.attempts);
+                    job.next_attempt_at = now + self.cfg().backoff(job.attempts);
                 }
             }
             _ => {
@@ -486,7 +508,8 @@ impl UploadQueue {
                     return Ok(Step::Wait(at));
                 }
                 let info = self.driver.processing_status(&id).await?;
-                match evaluate(&info, &self.config.verification, &self.local_context(job)) {
+                let rules = self.cfg().verification.clone();
+                match evaluate(&info, &rules, &self.local_context(job)) {
                     Verdict::Verified => {
                         job.state = UploadState::Verified;
                         job.verified_at = Some(self.clock.now());
@@ -496,9 +519,9 @@ impl UploadQueue {
                         }
                         Ok(Step::Continue)
                     }
-                    Verdict::Pending(_) => Ok(Step::Wait(
-                        self.clock.now() + self.config.poll_interval_secs,
-                    )),
+                    Verdict::Pending(_) => {
+                        Ok(Step::Wait(self.clock.now() + self.cfg().poll_interval_secs))
+                    }
                     Verdict::Failed(reason) => {
                         Err(CoreError::Invalid(format!("processing failed: {reason}")))
                     }
@@ -529,7 +552,8 @@ impl UploadQueue {
     }
 
     async fn delete_local(&self, job: &mut UploadJob) -> CoreResult<Step> {
-        let policy = &self.config.deletion;
+        let policy = self.cfg().deletion.clone();
+        let policy = &policy;
         let now = self.clock.now();
         if job.verified_at.is_none() {
             job.verified_at = Some(now);
@@ -549,7 +573,7 @@ impl UploadQueue {
         let fresh = match self.driver.processing_status(&id).await {
             Ok(info) => Some(evaluate(
                 &info,
-                &self.config.verification,
+                &self.cfg().verification,
                 &self.local_context(job),
             )),
             Err(CoreError::NotFound(_)) => None,
@@ -571,7 +595,7 @@ impl UploadQueue {
                 Ok(Step::Continue)
             }
             DeleteDecision::WaitUntil(at) => Ok(Step::Wait(at)),
-            DeleteDecision::Recheck(_) => Ok(Step::Wait(now + self.config.poll_interval_secs)),
+            DeleteDecision::Recheck(_) => Ok(Step::Wait(now + self.cfg().poll_interval_secs)),
             DeleteDecision::Keep(reason) => {
                 self.event(job.id, "delete_skipped", &reason)?;
                 job.delete_local_after = false;
@@ -1343,6 +1367,57 @@ mod tests {
             .filter(|e| e.kind == kind)
             .map(|e| e.message)
             .collect()
+    }
+
+    #[test]
+    fn update_config_applies_live() {
+        let env = Env::new(
+            MockDriver::default(),
+            &[("a", 4), ("b", 4), ("c", 4), ("big", 40)],
+        );
+        let q = env.queue(QueueConfig {
+            max_concurrent: 1,
+            deletion: DeletionPolicy {
+                grace_period_secs: 100,
+                ..Default::default()
+            },
+            ..cfg()
+        });
+        let id = verified_job(&env, "a", 4);
+        env.add("b", false);
+        env.add("c", false);
+        assert_eq!(q.runnable_jobs().unwrap().len(), 1);
+        let mut c = q.config();
+        c.max_concurrent = 3;
+        q.update_config(c);
+        assert_eq!(q.runnable_jobs().unwrap().len(), 3);
+
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(id).state, UploadState::Verified);
+        let mut c = q.config();
+        c.deletion.grace_period_secs = 0;
+        c.deletion.use_recycle_bin = false;
+        c.chunk_size = Some(40);
+        q.update_config(c);
+        assert_eq!(
+            env.driver
+                .chunk_size
+                .load(std::sync::atomic::Ordering::Relaxed),
+            40
+        );
+        env.clock.advance(100);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(id).state, UploadState::LocalDeleted);
+        assert!(env.fs.1.lock().unwrap().is_empty());
+        assert_eq!(
+            events(&env, id, "local_deleted"),
+            vec!["permanent".to_string()]
+        );
+
+        let big = env.add("big", false);
+        block(q.tick()).unwrap();
+        let j = env.job(big);
+        assert!(j.video_id.is_some(), "uploaded in one chunk: {j:?}");
     }
 
     #[test]

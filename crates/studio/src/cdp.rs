@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use base64::Engine;
 use chromiumoxide::{Browser, Page};
 use driveyt_core::driver::{
-    PlaylistItemsPage, PlaylistPage, ProcessingInfo, StudioDriver, UploadProgress, UploadRequest, VideoMetadata,
-    VideoPage,
+    PlaylistItemsPage, PlaylistPage, ProcessingInfo, StudioDriver, UploadProgress, UploadRequest,
+    VideoMetadata, VideoPage,
 };
 use driveyt_core::models::{Video, VideoId, Visibility};
 use driveyt_core::{CoreError, CoreResult};
@@ -33,7 +33,7 @@ pub struct CdpStudioDriver {
     debug_url: String,
     conn: Mutex<Option<Connection>>,
     counter: AtomicU64,
-    chunk_size: u64,
+    chunk_size: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,15 +98,23 @@ impl CdpStudioDriver {
             debug_url: debug_url.into(),
             conn: Mutex::new(None),
             counter: AtomicU64::new(0),
-            chunk_size: CHUNK_SIZE,
+            chunk_size: AtomicU64::new(CHUNK_SIZE),
         }
     }
 
     /// Rounded down to the 256 KiB granularity resumable uploads require.
-    pub fn with_chunk_size(mut self, size: u64) -> Self {
-        let g = driveyt_core::settings::CHUNK_GRANULARITY;
-        self.chunk_size = (size / g).max(1) * g;
+    pub fn with_chunk_size(self, size: u64) -> Self {
+        self.set_chunk_size(size);
         self
+    }
+
+    fn rounded_chunk(size: u64) -> u64 {
+        let g = driveyt_core::settings::CHUNK_GRANULARITY;
+        (size / g).max(1) * g
+    }
+
+    fn chunk(&self) -> u64 {
+        self.chunk_size.load(Ordering::Relaxed)
     }
 
     async fn connect(&self) -> CoreResult<Connection> {
@@ -324,6 +332,11 @@ impl StudioDriver for CdpStudioDriver {
         true
     }
 
+    fn set_chunk_size(&self, size: u64) {
+        self.chunk_size
+            .store(Self::rounded_chunk(size), Ordering::Relaxed);
+    }
+
     async fn check_session(&self) -> CoreResult<String> {
         self.channel_id().await
     }
@@ -390,7 +403,7 @@ impl StudioDriver for CdpStudioDriver {
         total: u64,
     ) -> CoreResult<UploadProgress> {
         let s = UploadSession::decode(session)?;
-        let len = self.chunk_size.min(total.saturating_sub(offset));
+        let len = self.chunk().min(total.saturating_sub(offset));
         let finalize = offset + len >= total;
         let data = read_chunk(path, offset, len).await?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
@@ -493,13 +506,10 @@ mod tests {
     #[test]
     fn chunk_size_rounds_to_granularity() {
         let d = CdpStudioDriver::new(DEFAULT_DEBUG_URL).with_chunk_size(1_000_000);
-        assert_eq!(d.chunk_size, 3 * 256 * 1024);
+        assert_eq!(d.chunk(), 3 * 256 * 1024);
         let d = CdpStudioDriver::new(DEFAULT_DEBUG_URL).with_chunk_size(1);
-        assert_eq!(d.chunk_size, 256 * 1024);
-        assert_eq!(
-            CdpStudioDriver::new(DEFAULT_DEBUG_URL).chunk_size,
-            CHUNK_SIZE
-        );
+        assert_eq!(d.chunk(), 256 * 1024);
+        assert_eq!(CdpStudioDriver::new(DEFAULT_DEBUG_URL).chunk(), CHUNK_SIZE);
     }
 
     #[test]

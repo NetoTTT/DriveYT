@@ -476,11 +476,16 @@ pub fn parse_playlist_page(body: &str) -> CoreResult<PlaylistPage> {
 }
 
 fn item_video_id(item: &Value) -> Option<String> {
-    ["/videoId", "/video/videoId", "/playlistVideo/videoId", "/playlistItem/videoId"]
-        .iter()
-        .find_map(|p| item.pointer(p)?.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
+    [
+        "/videoId",
+        "/video/videoId",
+        "/playlistVideo/videoId",
+        "/playlistItem/videoId",
+    ]
+    .iter()
+    .find_map(|p| item.pointer(p)?.as_str())
+    .filter(|s| !s.is_empty())
+    .map(String::from)
 }
 
 pub fn parse_playlist_items_page(body: &str) -> CoreResult<PlaylistItemsPage> {
@@ -525,7 +530,11 @@ mod tests {
         let b = list_creator_playlist_videos("PL1", Some("tok"));
         assert_eq!(b["playlistId"], "PL1");
         assert_eq!(b["pageToken"], "tok");
-        assert!(list_creator_playlist_videos("PL1", None).get("pageToken").is_none());
+        assert!(
+            list_creator_playlist_videos("PL1", None)
+                .get("pageToken")
+                .is_none()
+        );
         assert_eq!(playlist_delete("PL1"), json!({"playlistId": "PL1"}));
 
         let page = parse_playlist_items_page(PLAYLIST_ITEMS).unwrap();
@@ -538,7 +547,12 @@ mod tests {
         .unwrap();
         assert_eq!(alt.video_ids, ["z"]);
         assert!(alt.next_token.is_none());
-        assert!(parse_playlist_items_page("{}").unwrap().video_ids.is_empty());
+        assert!(
+            parse_playlist_items_page("{}")
+                .unwrap()
+                .video_ids
+                .is_empty()
+        );
         assert!(parse_playlist_items_page("not json").is_err());
     }
 

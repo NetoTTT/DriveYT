@@ -94,6 +94,7 @@ impl Settings {
         config.max_concurrent = self.max_concurrent.max(1) as usize;
         config.deletion.grace_period_secs = self.grace_period_secs.max(0);
         config.deletion.use_recycle_bin = self.use_recycle_bin;
+        config.chunk_size = Some(self.chunk_size);
     }
 
     pub fn queue_config(&self) -> QueueConfig {

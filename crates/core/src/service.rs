@@ -32,6 +32,7 @@ pub enum ServiceEvent {
     VideosChanged,
     FoldersChanged,
     QueueChanged,
+    ConnectionChanged(ConnectionStatus),
     Error(String),
 }
 
@@ -216,6 +217,15 @@ pub struct AppService {
     synced: AtomicBool,
     thumbnails: Option<Arc<ThumbnailCache>>,
     settings_store: Arc<Mutex<Store>>,
+    connection: Mutex<ConnectionPoll>,
+}
+
+pub const CONNECTION_CHECK_INTERVAL_SECS: i64 = 30;
+
+#[derive(Default)]
+struct ConnectionPoll {
+    last_check: Option<Timestamp>,
+    last_status: Option<ConnectionStatus>,
 }
 
 impl AppService {
@@ -274,6 +284,7 @@ impl AppService {
             subscribers: Mutex::default(),
             synced: AtomicBool::new(false),
             thumbnails: None,
+            connection: Mutex::default(),
         }
     }
 
@@ -292,27 +303,63 @@ impl AppService {
             .load_settings()
     }
 
-    /// Persists settings. Returns true when the change needs a restart to take effect.
+    /// Persists settings and applies queue settings live. Returns true when the
+    /// change needs a restart (backend mode or debug URL).
     pub fn save_settings(&self, s: &Settings) -> CoreResult<bool> {
         let old = self.settings()?;
         self.settings_store
             .lock()
             .map_err(|_| CoreError::Invalid("store poisoned".into()))?
             .save_settings(s)?;
-        let restart = old.backend != s.backend
-            || old.debug_url.trim() != s.debug_url.trim()
-            || old.max_concurrent != s.max_concurrent
-            || old.chunk_size != s.chunk_size
-            || old.grace_period_secs != s.grace_period_secs
-            || old.use_recycle_bin != s.use_recycle_bin;
-        Ok(restart)
+        let mut config = self.queue.config();
+        s.apply_to(&mut config);
+        self.update_config(config);
+        Ok(old.backend != s.backend || old.debug_url.trim() != s.debug_url.trim())
+    }
+
+    /// Applies queue config (concurrency, deletion, verification, chunk size) without restart.
+    pub fn update_config(&self, config: QueueConfig) {
+        self.queue.update_config(config);
+        self.emit(ServiceEvent::QueueChanged);
     }
 
     pub async fn connection_status(&self) -> ConnectionStatus {
-        if !self.driver.is_live() {
-            return ConnectionStatus::Offline;
+        let st = if !self.driver.is_live() {
+            ConnectionStatus::Offline
+        } else {
+            ConnectionStatus::from_check(self.driver.check_session().await)
+        };
+        self.record_connection(&st);
+        st
+    }
+
+    fn record_connection(&self, st: &ConnectionStatus) {
+        let now = self.clock.now();
+        let changed = {
+            let mut c = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+            c.last_check = Some(now);
+            let changed = c.last_status.as_ref() != Some(st);
+            c.last_status = Some(st.clone());
+            changed
+        };
+        if changed {
+            self.emit(ServiceEvent::ConnectionChanged(st.clone()));
         }
-        ConnectionStatus::from_check(self.driver.check_session().await)
+    }
+
+    /// Checks the connection if the last check is older than the interval.
+    /// Emits `ConnectionChanged` when the status differs; returns the new status if checked.
+    pub async fn poll_connection(&self) -> Option<ConnectionStatus> {
+        let now = self.clock.now();
+        {
+            let c = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = c.last_check
+                && now - t < CONNECTION_CHECK_INTERVAL_SECS
+            {
+                return None;
+            }
+        }
+        Some(self.connection_status().await)
     }
 
     pub fn with_thumbnail_cache(mut self, cache: ThumbnailCache) -> Self {
@@ -1532,8 +1579,10 @@ mod tests {
         assert_eq!(r, MirrorReport::default());
         assert_eq!(env.driver.calls(MockOp::RemoveFromPlaylist), removes);
 
-        env.driver
-            .fail_next(MockOp::ListPlaylistItems, crate::driver::MockFailure::Transient);
+        env.driver.fail_next(
+            MockOp::ListPlaylistItems,
+            crate::driver::MockFailure::Transient,
+        );
         assert!(block(env.svc.resync_folder_playlist(f)).is_err());
     }
 
@@ -1564,8 +1613,10 @@ mod tests {
         assert!(env.driver.playlist_videos("PLk").is_some());
         assert_eq!(env.driver.calls(MockOp::DeletePlaylist), 0);
 
-        env.driver
-            .fail_next(MockOp::DeletePlaylist, crate::driver::MockFailure::Transient);
+        env.driver.fail_next(
+            MockOp::DeletePlaylist,
+            crate::driver::MockFailure::Transient,
+        );
         assert!(block(env.svc.delete_folder_with_playlists(drop_root, true)).is_err());
         assert!(env.svc.folder_tree().unwrap().iter().any(|n| n.id == child));
 
@@ -1704,6 +1755,46 @@ mod tests {
     }
 
     #[test]
+    fn connection_poll_is_rate_limited_and_emits_changes() {
+        let mut d = MockDriver::default();
+        d.live = true;
+        let env = env_with_driver(d, "connpoll");
+        let rx = env.svc.subscribe();
+        let first = block(env.svc.poll_connection()).unwrap();
+        assert!(matches!(first, ConnectionStatus::Connected { .. }));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServiceEvent::ConnectionChanged(
+                ConnectionStatus::Connected { .. }
+            ))
+        ));
+        assert!(block(env.svc.poll_connection()).is_none());
+        env.clock
+            .0
+            .fetch_add(CONNECTION_CHECK_INTERVAL_SECS - 1, Ordering::SeqCst);
+        assert!(block(env.svc.poll_connection()).is_none());
+        env.clock.0.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(block(env.svc.poll_connection()), Some(first.clone()));
+        assert!(rx.try_recv().is_err(), "unchanged status emits nothing");
+
+        env.driver
+            .fail_next(MockOp::Session, crate::driver::MockFailure::Auth);
+        env.clock
+            .0
+            .fetch_add(CONNECTION_CHECK_INTERVAL_SECS, Ordering::SeqCst);
+        assert_eq!(
+            block(env.svc.poll_connection()),
+            Some(ConnectionStatus::NotSignedIn)
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServiceEvent::ConnectionChanged(
+                ConnectionStatus::NotSignedIn
+            ))
+        ));
+    }
+
+    #[test]
     fn settings_facade_roundtrip() {
         let env = env_with(vec![], "settings");
         let mut s = env.svc.settings().unwrap();
@@ -1712,6 +1803,21 @@ mod tests {
         s.delete_local_default = true;
         assert!(!env.svc.save_settings(&s).unwrap());
         s.max_concurrent = 4;
+        s.grace_period_secs = 7;
+        s.use_recycle_bin = false;
+        s.chunk_size = 2 * 1024 * 1024;
+        assert!(!env.svc.save_settings(&s).unwrap());
+        let c = env.svc.queue().config();
+        assert_eq!(c.max_concurrent, 4);
+        assert_eq!(c.deletion.grace_period_secs, 7);
+        assert!(!c.deletion.use_recycle_bin);
+        assert_eq!(
+            env.driver.chunk_size.load(Ordering::Relaxed),
+            2 * 1024 * 1024
+        );
+        s.debug_url = "http://127.0.0.1:9333".into();
+        assert!(env.svc.save_settings(&s).unwrap());
+        s.backend = crate::settings::BackendMode::Studio;
         assert!(env.svc.save_settings(&s).unwrap());
         assert_eq!(env.svc.settings().unwrap(), s);
         s.chunk_size = 1;
