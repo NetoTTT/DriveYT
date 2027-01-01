@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 
 use crate::payloads::{self, ListQuery};
 
-pub const DEFAULT_DEBUG_URL: &str = "http://127.0.0.1:9222";
+pub const DEFAULT_DEBUG_URL: &str = driveyt_core::settings::DEFAULT_DEBUG_URL;
 pub const STUDIO_URL: &str = "https://studio.youtube.com/";
 pub const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
 
@@ -33,6 +33,7 @@ pub struct CdpStudioDriver {
     debug_url: String,
     conn: Mutex<Option<Connection>>,
     counter: AtomicU64,
+    chunk_size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,7 +98,15 @@ impl CdpStudioDriver {
             debug_url: debug_url.into(),
             conn: Mutex::new(None),
             counter: AtomicU64::new(0),
+            chunk_size: CHUNK_SIZE,
         }
+    }
+
+    /// Rounded down to the 256 KiB granularity resumable uploads require.
+    pub fn with_chunk_size(mut self, size: u64) -> Self {
+        let g = driveyt_core::settings::CHUNK_GRANULARITY;
+        self.chunk_size = (size / g).max(1) * g;
+        self
     }
 
     async fn connect(&self) -> CoreResult<Connection> {
@@ -288,6 +297,14 @@ async fn read_chunk(path: &str, offset: u64, len: u64) -> CoreResult<Vec<u8>> {
 
 #[async_trait]
 impl StudioDriver for CdpStudioDriver {
+    fn is_live(&self) -> bool {
+        true
+    }
+
+    async fn check_session(&self) -> CoreResult<String> {
+        self.channel_id().await
+    }
+
     async fn list_videos(&self, page_token: Option<String>) -> CoreResult<VideoPage> {
         self.list_videos_query(&ListQuery {
             page_token,
@@ -350,7 +367,7 @@ impl StudioDriver for CdpStudioDriver {
         total: u64,
     ) -> CoreResult<UploadProgress> {
         let s = UploadSession::decode(session)?;
-        let len = CHUNK_SIZE.min(total.saturating_sub(offset));
+        let len = self.chunk_size.min(total.saturating_sub(offset));
         let finalize = offset + len >= total;
         let data = read_chunk(path, offset, len).await?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
@@ -437,6 +454,18 @@ fn str_refs(ids: &[VideoId]) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_size_rounds_to_granularity() {
+        let d = CdpStudioDriver::new(DEFAULT_DEBUG_URL).with_chunk_size(1_000_000);
+        assert_eq!(d.chunk_size, 3 * 256 * 1024);
+        let d = CdpStudioDriver::new(DEFAULT_DEBUG_URL).with_chunk_size(1);
+        assert_eq!(d.chunk_size, 256 * 1024);
+        assert_eq!(
+            CdpStudioDriver::new(DEFAULT_DEBUG_URL).chunk_size,
+            CHUNK_SIZE
+        );
+    }
 
     #[test]
     fn session_roundtrip() {

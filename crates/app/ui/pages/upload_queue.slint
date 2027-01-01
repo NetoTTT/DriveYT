@@ -8,6 +8,7 @@ export component UploadQueue inherits Panel {
     in property <string> summary;
     in property <bool> paused;
     in property <string> pause-reason;
+    in property <bool> delete-default;
     callback pause-queue();
     callback resume-queue();
     callback pick-files(int, bool);
@@ -18,7 +19,7 @@ export component UploadQueue inherits Panel {
     callback unblock();
 
     vis := ComboBox { model: ["Private", "Unlisted", "Public"]; }
-    del := CheckBox { text: "Delete local file after verified"; }
+    del := CheckBox { text: "Delete local file after verified"; checked: root.delete-default; }
     HorizontalLayout {
         spacing: 4px;
         Button { text: "Add files"; clicked => { root.pick-files(vis.current-index, del.checked); } }

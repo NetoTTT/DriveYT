@@ -1,0 +1,89 @@
+import { Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { Panel } from "../components/panel.slint";
+import { SettingsData, ConnectionInfo } from "../types.slint";
+
+component Field inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 8px;
+    Text { text: root.label; width: 200px; vertical-alignment: center; }
+    @children
+}
+
+export component ConnectionStatusView inherits Panel {
+    title: "Connection";
+    in property <ConnectionInfo> connection;
+    in property <string> active-mode;
+    in property <string> launch-preview;
+    callback check-connection();
+    callback launch-chrome();
+
+    Text { text: "Running: " + root.active-mode; color: #555; }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            background: root.connection.state == 1 ? #2a2 : root.connection.state == 2 ? #e90 : root.connection.state == 3 ? #c22 : #999;
+        }
+        Text { text: root.connection.text; wrap: word-wrap; horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Button { text: "Check connection"; clicked => { root.check-connection(); } }
+        Button { text: "Launch Chrome (DriveYT profile)"; clicked => { root.launch-chrome(); } }
+    }
+    Text { text: root.launch-preview; color: #666; font-size: 11px; wrap: word-wrap; }
+}
+
+export component SettingsPage inherits VerticalLayout {
+    in property <SettingsData> settings;
+    in property <ConnectionInfo> connection;
+    in property <string> active-mode;
+    in property <string> launch-preview;
+    callback save(SettingsData);
+    callback check-connection <=> conn.check-connection;
+    callback launch-chrome(SettingsData);
+    callback close();
+
+    function current() -> SettingsData {
+        {
+            backend-index: backend.current-index,
+            debug-url: url.text,
+            max-concurrent: conc.text,
+            chunk-mib: chunk.text,
+            delete-local-default: del.checked,
+            grace-hours: grace.text,
+            recycle-bin: bin.checked,
+            chrome-path: chrome.text,
+            profile-dir: prof.text,
+        }
+    }
+
+    spacing: 8px;
+    conn := ConnectionStatusView {
+        connection: root.connection;
+        active-mode: root.active-mode;
+        launch-preview: root.launch-preview;
+        launch-chrome => { root.launch-chrome(root.current()); }
+    }
+    Panel {
+        title: "Settings";
+        Field { label: "Default mode (on start)"; backend := ComboBox { model: ["Mock (offline)", "YouTube Studio via Chrome"]; current-index: root.settings.backend-index; } }
+        Field { label: "Chrome debug URL"; url := LineEdit { text: root.settings.debug-url; } }
+        Field { label: "Chrome executable (blank = auto)"; chrome := LineEdit { text: root.settings.chrome-path; } }
+        Field { label: "DriveYT Chrome profile dir"; prof := LineEdit { text: root.settings.profile-dir; } }
+        Field { label: "Max concurrent uploads"; conc := LineEdit { text: root.settings.max-concurrent; } }
+        Field { label: "Upload chunk size (MiB)"; chunk := LineEdit { text: root.settings.chunk-mib; } }
+        Field { label: "Grace before local delete (hours)"; grace := LineEdit { text: root.settings.grace-hours; } }
+        del := CheckBox { text: "Delete local files after verified upload by default"; checked: root.settings.delete-local-default; }
+        bin := CheckBox { text: "Move deleted local files to the recycle bin"; checked: root.settings.recycle-bin; }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            Button { text: "Save"; clicked => { root.save(root.current()); } }
+            Button { text: "Back"; clicked => { root.close(); } }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+}

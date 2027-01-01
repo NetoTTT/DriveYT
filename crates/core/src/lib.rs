@@ -6,6 +6,7 @@ pub mod models;
 pub mod queue;
 pub mod rate_limit;
 pub mod service;
+pub mod settings;
 pub mod store;
 pub mod thumbnails;
 pub mod verification;
@@ -23,6 +24,7 @@ pub use service::{
     PlaylistLink, QueueSnapshot, ServiceEvent, VideoFilter, VideoListPage, VideoListRequest,
     VideoRow,
 };
+pub use settings::{BackendMode, ConnectionStatus, Settings};
 pub use store::Store;
 pub use store::{VideoQuery, VideoSort};
 pub use thumbnails::{ThumbnailCache, ThumbnailFetcher};

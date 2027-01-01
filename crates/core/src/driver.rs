@@ -109,6 +109,17 @@ pub trait StudioDriver: Send + Sync {
     ) -> CoreResult<()>;
     /// Uploads a custom thumbnail (jpg/png, <= 2 MB) read from `path`.
     async fn set_thumbnail(&self, id: &VideoId, path: &str) -> CoreResult<()>;
+
+    /// Checks the browser session and returns the signed-in channel id.
+    /// `AuthRequired` means reachable but signed out; other errors mean unreachable.
+    async fn check_session(&self) -> CoreResult<String> {
+        Ok("mock".into())
+    }
+
+    /// Whether this driver talks to a real backend (false for mocks).
+    fn is_live(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,6 +135,7 @@ pub enum MockOp {
     AddToPlaylist,
     RemoveFromPlaylist,
     Thumbnail,
+    Session,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +185,8 @@ pub struct MockDriver {
     pub videos: Vec<Video>,
     pub chunk_size: u64,
     pub polls_until_processed: u32,
+    /// Pretend to be a real backend so connection checks run.
+    pub live: bool,
     state: Mutex<MockState>,
 }
 
@@ -182,6 +196,7 @@ impl Default for MockDriver {
             videos: Vec::new(),
             chunk_size: 4,
             polls_until_processed: 0,
+            live: false,
             state: Mutex::default(),
         }
     }
@@ -315,6 +330,15 @@ fn finish(st: &mut MockState, session: &str, polls: u32) -> CoreResult<UploadPro
 
 #[async_trait]
 impl StudioDriver for MockDriver {
+    fn is_live(&self) -> bool {
+        self.live
+    }
+
+    async fn check_session(&self) -> CoreResult<String> {
+        drop(self.enter(MockOp::Session)?);
+        Ok("UCmock".into())
+    }
+
     async fn list_videos(&self, _page_token: Option<String>) -> CoreResult<VideoPage> {
         Ok(VideoPage {
             videos: self.videos.clone(),

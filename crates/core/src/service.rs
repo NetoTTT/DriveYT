@@ -13,6 +13,7 @@ use crate::models::{
 };
 use crate::queue::{Clock, LocalFs, QueueConfig, RealFs, SystemClock, UploadQueue};
 use crate::rate_limit::{ActionClass, RateLimiter};
+use crate::settings::{ConnectionStatus, Settings};
 use crate::store::{Store, VideoQuery, VideoSort};
 use crate::thumbnails::{ThumbnailCache, load_thumbnail};
 
@@ -214,11 +215,20 @@ pub struct AppService {
     subscribers: Mutex<Vec<Sender<ServiceEvent>>>,
     synced: AtomicBool,
     thumbnails: Option<Arc<ThumbnailCache>>,
+    settings_store: Arc<Mutex<Store>>,
 }
 
 impl AppService {
     /// Uses the first profile in the store, creating a default one if none exists.
     pub fn new(driver: Arc<dyn StudioDriver>, store: Store) -> CoreResult<Self> {
+        Self::with_config(driver, store, QueueConfig::default())
+    }
+
+    pub fn with_config(
+        driver: Arc<dyn StudioDriver>,
+        store: Store,
+        config: QueueConfig,
+    ) -> CoreResult<Self> {
         let profile = match store.list_profiles()?.into_iter().next() {
             Some(p) => p.id,
             None => store.create_profile("default", None)?.id,
@@ -229,7 +239,7 @@ impl AppService {
             driver,
             Arc::new(RealFs),
             Arc::new(SystemClock),
-            QueueConfig::default(),
+            config,
         ))
     }
 
@@ -254,6 +264,7 @@ impl AppService {
         let _ = queue.restore_limits();
         Self {
             profile,
+            settings_store: store.clone(),
             store,
             driver,
             fs,
@@ -264,6 +275,44 @@ impl AppService {
             synced: AtomicBool::new(false),
             thumbnails: None,
         }
+    }
+
+    /// Keeps settings in a separate store (e.g. on disk while the data store is in memory).
+    pub fn with_settings_store(mut self, store: Arc<Mutex<Store>>) -> Self {
+        self.settings_store = store;
+        self
+    }
+
+    // Settings and connection
+
+    pub fn settings(&self) -> CoreResult<Settings> {
+        self.settings_store
+            .lock()
+            .map_err(|_| CoreError::Invalid("store poisoned".into()))?
+            .load_settings()
+    }
+
+    /// Persists settings. Returns true when the change needs a restart to take effect.
+    pub fn save_settings(&self, s: &Settings) -> CoreResult<bool> {
+        let old = self.settings()?;
+        self.settings_store
+            .lock()
+            .map_err(|_| CoreError::Invalid("store poisoned".into()))?
+            .save_settings(s)?;
+        let restart = old.backend != s.backend
+            || old.debug_url.trim() != s.debug_url.trim()
+            || old.max_concurrent != s.max_concurrent
+            || old.chunk_size != s.chunk_size
+            || old.grace_period_secs != s.grace_period_secs
+            || old.use_recycle_bin != s.use_recycle_bin;
+        Ok(restart)
+    }
+
+    pub async fn connection_status(&self) -> ConnectionStatus {
+        if !self.driver.is_live() {
+            return ConnectionStatus::Offline;
+        }
+        ConnectionStatus::from_check(self.driver.check_session().await)
     }
 
     pub fn with_thumbnail_cache(mut self, cache: ThumbnailCache) -> Self {
@@ -1475,5 +1524,87 @@ mod tests {
         assert_eq!(svc.next_queue_wakeup().unwrap(), None);
         svc.resume_queue().unwrap();
         assert!(!svc.queue_snapshot().unwrap().paused);
+    }
+
+    #[test]
+    fn settings_facade_roundtrip() {
+        let env = env_with(vec![], "settings");
+        let mut s = env.svc.settings().unwrap();
+        assert_eq!(s, Settings::default());
+        assert!(!env.svc.save_settings(&s).unwrap());
+        s.delete_local_default = true;
+        assert!(!env.svc.save_settings(&s).unwrap());
+        s.max_concurrent = 4;
+        assert!(env.svc.save_settings(&s).unwrap());
+        assert_eq!(env.svc.settings().unwrap(), s);
+        s.chunk_size = 1;
+        assert!(env.svc.save_settings(&s).is_err());
+    }
+
+    #[test]
+    fn separate_settings_store() {
+        let other = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let svc = AppService::new(
+            Arc::new(MockDriver::default()),
+            Store::open_in_memory().unwrap(),
+        )
+        .unwrap()
+        .with_settings_store(other.clone());
+        let s = Settings {
+            max_concurrent: 3,
+            ..Default::default()
+        };
+        svc.save_settings(&s).unwrap();
+        assert_eq!(
+            other
+                .lock()
+                .unwrap()
+                .load_settings()
+                .unwrap()
+                .max_concurrent,
+            3
+        );
+        assert_eq!(
+            svc.store
+                .lock()
+                .unwrap()
+                .load_settings()
+                .unwrap()
+                .max_concurrent,
+            2
+        );
+    }
+
+    #[test]
+    fn connection_status_mapping() {
+        let mut d = MockDriver::default();
+        let offline = AppService::new(
+            Arc::new(MockDriver::default()),
+            Store::open_in_memory().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            block(offline.connection_status()),
+            ConnectionStatus::Offline
+        );
+        d.live = true;
+        let d = Arc::new(d);
+        let svc = AppService::new(d.clone(), Store::open_in_memory().unwrap()).unwrap();
+        assert_eq!(
+            block(svc.connection_status()),
+            ConnectionStatus::Connected {
+                channel_id: "UCmock".into()
+            }
+        );
+        d.fail_next(MockOp::Session, crate::driver::MockFailure::Auth);
+        assert_eq!(
+            block(svc.connection_status()),
+            ConnectionStatus::NotSignedIn
+        );
+        d.fail_next(MockOp::Session, crate::driver::MockFailure::Transient);
+        assert!(matches!(
+            block(svc.connection_status()),
+            ConnectionStatus::ChromeUnreachable(_)
+        ));
     }
 }

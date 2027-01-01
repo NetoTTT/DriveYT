@@ -14,7 +14,88 @@ use driveyt_core::{
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tokio::runtime::Handle;
 
-use crate::{FolderItem, JobItem, MainWindow, VideoDetails, VideoItem};
+use driveyt_core::{BackendMode, ConnectionStatus, Settings};
+use driveyt_studio::{ChromeLaunch, find_chrome};
+
+use crate::{
+    ConnectionInfo, FolderItem, JobItem, MainWindow, SettingsData, VideoDetails, VideoItem,
+};
+
+pub struct AppInfo {
+    pub label: String,
+    pub default_profile_dir: PathBuf,
+}
+
+const MIB: u64 = 1024 * 1024;
+
+fn settings_to_ui(s: &Settings) -> SettingsData {
+    SettingsData {
+        backend_index: match s.backend {
+            BackendMode::Mock => 0,
+            BackendMode::Studio => 1,
+        },
+        debug_url: s.debug_url.clone().into(),
+        max_concurrent: s.max_concurrent.to_string().into(),
+        chunk_mib: format!("{}", s.chunk_size as f64 / MIB as f64).into(),
+        delete_local_default: s.delete_local_default,
+        grace_hours: format!("{}", s.grace_period_secs as f64 / 3600.0).into(),
+        recycle_bin: s.use_recycle_bin,
+        chrome_path: s.chrome_path.clone().into(),
+        profile_dir: s.chrome_profile_dir.clone().into(),
+    }
+}
+
+fn settings_from_ui(d: &SettingsData) -> Result<Settings, String> {
+    let num = |v: &SharedString, what: &str| -> Result<f64, String> {
+        v.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .ok_or_else(|| format!("{what} must be a number"))
+    };
+    Ok(Settings {
+        backend: if d.backend_index == 1 {
+            BackendMode::Studio
+        } else {
+            BackendMode::Mock
+        },
+        debug_url: d.debug_url.trim().to_string(),
+        max_concurrent: d
+            .max_concurrent
+            .trim()
+            .parse()
+            .map_err(|_| "max concurrent must be a whole number".to_string())?,
+        chunk_size: (num(&d.chunk_mib, "chunk size")? * MIB as f64).round() as u64,
+        delete_local_default: d.delete_local_default,
+        grace_period_secs: (num(&d.grace_hours, "grace period")? * 3600.0).round() as i64,
+        use_recycle_bin: d.recycle_bin,
+        chrome_path: d.chrome_path.trim().to_string(),
+        chrome_profile_dir: d.profile_dir.trim().to_string(),
+    })
+}
+
+fn connection_to_ui(c: &ConnectionStatus) -> ConnectionInfo {
+    ConnectionInfo {
+        state: match c {
+            ConnectionStatus::Offline => 0,
+            ConnectionStatus::Connected { .. } => 1,
+            ConnectionStatus::NotSignedIn => 2,
+            ConnectionStatus::ChromeUnreachable(_) => 3,
+        },
+        text: c.label().into(),
+    }
+}
+
+fn chrome_launch(s: &Settings, default_profile: &Path) -> Result<ChromeLaunch, String> {
+    let chrome = find_chrome(&s.chrome_path)
+        .ok_or_else(|| "Chrome not found; set the executable path in settings".to_string())?;
+    let profile = if s.chrome_profile_dir.is_empty() {
+        default_profile.to_path_buf()
+    } else {
+        PathBuf::from(&s.chrome_profile_dir)
+    };
+    Ok(ChromeLaunch::new(chrome, &s.debug_url, profile))
+}
 
 const VISIBILITIES: [Visibility; 3] = [
     Visibility::Private,
@@ -76,6 +157,7 @@ struct Ctx {
     service: Arc<AppService>,
     rt: Handle,
     state: Rc<RefCell<UiState>>,
+    default_profile_dir: PathBuf,
 }
 
 impl Ctx {
@@ -96,6 +178,69 @@ impl Ctx {
                 self.status(format!("Error: {e}"));
                 None
             }
+        }
+    }
+
+    fn load_settings(&self) {
+        let Some(w) = self.ui() else { return };
+        if let Some(s) = self.report(self.service.settings()) {
+            w.set_launch_preview(
+                match chrome_launch(&s, &self.default_profile_dir) {
+                    Ok(l) => l.display(),
+                    Err(e) => e,
+                }
+                .into(),
+            );
+            w.set_settings(settings_to_ui(&s));
+        }
+    }
+
+    fn check_connection(&self) {
+        let weak = self.window.clone();
+        let svc = self.service.clone();
+        if let Some(w) = self.ui() {
+            w.set_connection(ConnectionInfo {
+                state: 0,
+                text: "Checking connection...".into(),
+            });
+        }
+        self.rt.spawn(async move {
+            let st = svc.connection_status().await;
+            let _ = weak.upgrade_in_event_loop(move |w| w.set_connection(connection_to_ui(&st)));
+        });
+    }
+
+    fn save_settings(&self, d: SettingsData) {
+        let s = match settings_from_ui(&d) {
+            Ok(s) => s,
+            Err(e) => return self.status(format!("Error: {e}")),
+        };
+        if let Some(restart) = self.report(self.service.save_settings(&s)) {
+            self.load_settings();
+            self.status(if restart {
+                "Settings saved; restart DriveYT to apply mode, connection and queue changes"
+            } else {
+                "Settings saved"
+            });
+        }
+    }
+
+    fn launch_chrome(&self, d: SettingsData) {
+        let s = match settings_from_ui(&d) {
+            Ok(s) => s,
+            Err(e) => return self.status(format!("Error: {e}")),
+        };
+        let launch = match chrome_launch(&s, &self.default_profile_dir) {
+            Ok(l) => l,
+            Err(e) => return self.status(format!("Error: {e}")),
+        };
+        let _ = std::fs::create_dir_all(&launch.profile_dir);
+        match launch.command().spawn() {
+            Ok(_) => self.status(format!(
+                "Launched Chrome on port {}; sign in to YouTube Studio there, then check the connection",
+                launch.port
+            )),
+            Err(e) => self.status(format!("Could not launch Chrome: {e}")),
         }
     }
 
@@ -410,13 +555,21 @@ fn with_ctx(f: impl FnOnce(&Rc<Ctx>)) {
     });
 }
 
-pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, label: String) {
+pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: AppInfo) {
+    let label = info.label;
     let ctx = Rc::new(Ctx {
         window: window.as_weak(),
         service: service.clone(),
         rt: rt.clone(),
         state: Rc::default(),
+        default_profile_dir: info.default_profile_dir,
     });
+
+    window.set_active_mode(label.clone().into());
+    window.on_settings_opened(|| with_ctx(|c| c.load_settings()));
+    window.on_save_settings(|d| with_ctx(|c| c.save_settings(d)));
+    window.on_check_connection(|| with_ctx(|c| c.check_connection()));
+    window.on_launch_chrome(|d| with_ctx(|c| c.launch_chrome(d)));
     CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
 
     window.on_select_folder(|id| {
@@ -728,8 +881,30 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, label: St
     });
 
     window.set_status_text(label.into());
+    ctx.load_settings();
+    ctx.check_connection();
     ctx.load_folders();
     ctx.load_queue();
     ctx.load_videos();
     ctx.refresh_remote();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_ui_roundtrip() {
+        let s = Settings {
+            backend: BackendMode::Studio,
+            chunk_size: 8 * MIB,
+            grace_period_secs: 5400,
+            ..Default::default()
+        };
+        let back = settings_from_ui(&settings_to_ui(&s)).unwrap();
+        assert_eq!(back, s);
+        let mut d = settings_to_ui(&s);
+        d.max_concurrent = "two".into();
+        assert!(settings_from_ui(&d).is_err());
+    }
 }

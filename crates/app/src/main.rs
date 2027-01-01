@@ -1,38 +1,29 @@
 mod glue;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use driveyt_core::models::{Video, Visibility};
-use driveyt_core::{AppService, MockDriver, Store, StudioDriver, ThumbnailCache};
+use driveyt_core::{AppService, BackendMode, MockDriver, Store, StudioDriver, ThumbnailCache};
 use driveyt_studio::{CdpStudioDriver, HttpThumbnailFetcher};
 
 slint::include_modules!();
 
-enum Backend {
-    Mock,
-    Cdp(String),
-}
-
-fn parse_backend() -> Backend {
+/// CLI flags and DRIVEYT_CDP override the mode saved in settings for this run only.
+fn backend_override() -> Option<(BackendMode, Option<String>)> {
     let mut args = std::env::args().skip(1);
-    let mut backend = match std::env::var("DRIVEYT_CDP") {
-        Ok(url) if !url.is_empty() => Backend::Cdp(url),
-        _ => Backend::Mock,
+    let mut out = match std::env::var("DRIVEYT_CDP") {
+        Ok(url) if !url.is_empty() => Some((BackendMode::Studio, Some(url))),
+        _ => None,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--mock" => backend = Backend::Mock,
-            "--cdp" => {
-                let url = args
-                    .next()
-                    .unwrap_or_else(|| driveyt_studio::cdp::DEFAULT_DEBUG_URL.to_string());
-                backend = Backend::Cdp(url);
-            }
+            "--mock" => out = Some((BackendMode::Mock, None)),
+            "--cdp" => out = Some((BackendMode::Studio, args.next())),
             _ => {}
         }
     }
-    backend
+    out
 }
 
 fn mock_driver() -> MockDriver {
@@ -69,28 +60,43 @@ fn data_dir() -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (driver, store, thumbs_dir, label): (Arc<dyn StudioDriver>, Store, PathBuf, String) =
-        match parse_backend() {
-            Backend::Mock => (
-                Arc::new(mock_driver()),
-                Store::open_in_memory()?,
-                std::env::temp_dir().join("driveyt-mock-thumbnails"),
-                "Mock driver (no YouTube access)".into(),
-            ),
-            Backend::Cdp(url) => (
-                Arc::new(CdpStudioDriver::new(url.clone())),
-                Store::open(data_dir().join("driveyt.db"))?,
-                data_dir().join("thumbnails"),
-                format!("Studio over CDP at {url}"),
-            ),
-        };
+    let dir = data_dir();
+    let disk = Store::open(dir.join("driveyt.db"))?;
+    let settings = disk.load_settings()?;
+    let (mode, url) = match backend_override() {
+        Some((m, u)) => (m, u.unwrap_or_else(|| settings.debug_url.clone())),
+        None => (settings.backend, settings.debug_url.clone()),
+    };
+    let config = settings.queue_config();
+    let (service, label) = match mode {
+        BackendMode::Mock => {
+            let svc =
+                AppService::with_config(Arc::new(mock_driver()), Store::open_in_memory()?, config)?
+                    .with_settings_store(Arc::new(Mutex::new(disk)));
+            (svc, "Mock driver (no YouTube access)".to_string())
+        }
+        BackendMode::Studio => {
+            let driver: Arc<dyn StudioDriver> =
+                Arc::new(CdpStudioDriver::new(url.clone()).with_chunk_size(settings.chunk_size));
+            let svc = AppService::with_config(driver, disk, config)?;
+            (svc, format!("Studio over CDP at {url}"))
+        }
+    };
+    let thumbs_dir = match mode {
+        BackendMode::Mock => std::env::temp_dir().join("driveyt-mock-thumbnails"),
+        BackendMode::Studio => dir.join("thumbnails"),
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let cache = ThumbnailCache::new(thumbs_dir, Arc::new(HttpThumbnailFetcher::default()));
-    let service = Arc::new(AppService::new(driver, store)?.with_thumbnail_cache(cache));
+    let service = Arc::new(service.with_thumbnail_cache(cache));
     let window = MainWindow::new()?;
-    glue::wire(&window, service, runtime.handle().clone(), label);
+    let info = glue::AppInfo {
+        label,
+        default_profile_dir: dir.join("chrome-profile"),
+    };
+    glue::wire(&window, service, runtime.handle().clone(), info);
     window.run()?;
     Ok(())
 }

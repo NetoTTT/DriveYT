@@ -100,6 +100,12 @@ CREATE TABLE rate_state (
     pause_reason TEXT
 );
 "#,
+    r#"
+CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#,
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -173,6 +179,32 @@ impl Store {
             tx.pragma_update(None, "user_version", (i + 1) as u32)?;
             tx.commit()?;
         }
+        Ok(())
+    }
+
+    // Settings
+
+    pub fn load_settings(&self) -> CoreResult<crate::settings::Settings> {
+        let mut stmt = self.conn.prepare("SELECT key, value FROM settings")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(crate::settings::Settings::from_pairs(
+            rows.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        ))
+    }
+
+    pub fn save_settings(&mut self, s: &crate::settings::Settings) -> CoreResult<()> {
+        s.validate()?;
+        let tx = self.conn.transaction()?;
+        for (k, v) in s.to_pairs() {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![k, v],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -866,6 +898,41 @@ impl Store {
                 })
             })?
             .collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use crate::settings::{BackendMode, Settings};
+
+    #[test]
+    fn settings_persist_and_default() {
+        let dir = std::env::temp_dir().join(format!("driveyt-settings-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("s.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut st = Store::open(&path).unwrap();
+            assert_eq!(st.load_settings().unwrap(), Settings::default());
+            let s = Settings {
+                backend: BackendMode::Studio,
+                max_concurrent: 5,
+                ..Default::default()
+            };
+            st.save_settings(&s).unwrap();
+            let bad = Settings {
+                max_concurrent: 0,
+                ..Default::default()
+            };
+            assert!(st.save_settings(&bad).is_err());
+        }
+        let st = Store::open(&path).unwrap();
+        let s = st.load_settings().unwrap();
+        assert_eq!(s.backend, BackendMode::Studio);
+        assert_eq!(s.max_concurrent, 5);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

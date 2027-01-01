@@ -38,3 +38,20 @@ export struct VideoDetails {
     thumb: image,
     has-thumb: bool,
 }
+
+export struct SettingsData {
+    backend-index: int,
+    debug-url: string,
+    max-concurrent: string,
+    chunk-mib: string,
+    delete-local-default: bool,
+    grace-hours: string,
+    recycle-bin: bool,
+    chrome-path: string,
+    profile-dir: string,
+}
+
+export struct ConnectionInfo {
+    state: int,
+    text: string,
+}

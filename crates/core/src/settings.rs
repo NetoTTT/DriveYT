@@ -1,0 +1,282 @@
+use crate::error::{CoreError, CoreResult};
+use crate::queue::QueueConfig;
+
+pub const DEFAULT_DEBUG_URL: &str = "http://127.0.0.1:9222";
+pub const CHUNK_GRANULARITY: u64 = 256 * 1024;
+pub const MAX_CHUNK_SIZE: u64 = 64 * 1024 * 1024;
+pub const MAX_CONCURRENT_LIMIT: u32 = 8;
+
+fn chunk_ok(size: u64) -> bool {
+    (CHUNK_GRANULARITY..=MAX_CHUNK_SIZE).contains(&size) && size.is_multiple_of(CHUNK_GRANULARITY)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackendMode {
+    #[default]
+    Mock,
+    Studio,
+}
+
+impl BackendMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mock => "mock",
+            Self::Studio => "studio",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "mock" => Some(Self::Mock),
+            "studio" | "cdp" => Some(Self::Studio),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub backend: BackendMode,
+    pub debug_url: String,
+    pub max_concurrent: u32,
+    pub chunk_size: u64,
+    pub delete_local_default: bool,
+    pub grace_period_secs: i64,
+    pub use_recycle_bin: bool,
+    /// Explicit Chrome executable; empty means auto-detect.
+    pub chrome_path: String,
+    /// Dedicated Chrome user-data dir; empty means the app default.
+    pub chrome_profile_dir: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let q = QueueConfig::default();
+        Self {
+            backend: BackendMode::Mock,
+            debug_url: DEFAULT_DEBUG_URL.into(),
+            max_concurrent: q.max_concurrent as u32,
+            chunk_size: 4 * 1024 * 1024,
+            delete_local_default: false,
+            grace_period_secs: q.deletion.grace_period_secs,
+            use_recycle_bin: q.deletion.use_recycle_bin,
+            chrome_path: String::new(),
+            chrome_profile_dir: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> CoreResult<()> {
+        let url = self.debug_url.trim();
+        if !(url.starts_with("http://") || url.starts_with("ws://")) {
+            return Err(CoreError::Invalid(
+                "debug URL must start with http:// or ws://".into(),
+            ));
+        }
+        if self.max_concurrent == 0 || self.max_concurrent > MAX_CONCURRENT_LIMIT {
+            return Err(CoreError::Invalid(format!(
+                "max concurrent must be 1..={MAX_CONCURRENT_LIMIT}"
+            )));
+        }
+        if !chunk_ok(self.chunk_size) {
+            return Err(CoreError::Invalid(
+                "chunk size must be a multiple of 256 KiB, up to 64 MiB".into(),
+            ));
+        }
+        if self.grace_period_secs < 0 {
+            return Err(CoreError::Invalid("grace period cannot be negative".into()));
+        }
+        Ok(())
+    }
+
+    pub fn apply_to(&self, config: &mut QueueConfig) {
+        config.max_concurrent = self.max_concurrent.max(1) as usize;
+        config.deletion.grace_period_secs = self.grace_period_secs.max(0);
+        config.deletion.use_recycle_bin = self.use_recycle_bin;
+    }
+
+    pub fn queue_config(&self) -> QueueConfig {
+        let mut c = QueueConfig::default();
+        self.apply_to(&mut c);
+        c
+    }
+
+    pub fn to_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("backend", self.backend.as_str().into()),
+            ("debug_url", self.debug_url.trim().into()),
+            ("max_concurrent", self.max_concurrent.to_string()),
+            ("chunk_size", self.chunk_size.to_string()),
+            (
+                "delete_local_default",
+                self.delete_local_default.to_string(),
+            ),
+            ("grace_period_secs", self.grace_period_secs.to_string()),
+            ("use_recycle_bin", self.use_recycle_bin.to_string()),
+            ("chrome_path", self.chrome_path.trim().into()),
+            ("chrome_profile_dir", self.chrome_profile_dir.trim().into()),
+        ]
+    }
+
+    /// Unknown keys and unparsable values fall back to defaults.
+    pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut s = Self::default();
+        for (k, v) in pairs {
+            match k {
+                "backend" => {
+                    if let Some(b) = BackendMode::parse(v) {
+                        s.backend = b;
+                    }
+                }
+                "debug_url" if !v.is_empty() => s.debug_url = v.into(),
+                "max_concurrent" => s.max_concurrent = v.parse().unwrap_or(s.max_concurrent),
+                "chunk_size" => s.chunk_size = v.parse().unwrap_or(s.chunk_size),
+                "delete_local_default" => {
+                    s.delete_local_default = v.parse().unwrap_or(s.delete_local_default)
+                }
+                "grace_period_secs" => {
+                    s.grace_period_secs = v.parse().unwrap_or(s.grace_period_secs)
+                }
+                "use_recycle_bin" => s.use_recycle_bin = v.parse().unwrap_or(s.use_recycle_bin),
+                "chrome_path" => s.chrome_path = v.into(),
+                "chrome_profile_dir" => s.chrome_profile_dir = v.into(),
+                _ => {}
+            }
+        }
+        if s.validate().is_err() {
+            let d = Self::default();
+            if s.max_concurrent == 0 || s.max_concurrent > MAX_CONCURRENT_LIMIT {
+                s.max_concurrent = d.max_concurrent;
+            }
+            if !chunk_ok(s.chunk_size) {
+                s.chunk_size = d.chunk_size;
+            }
+            if s.grace_period_secs < 0 {
+                s.grace_period_secs = d.grace_period_secs;
+            }
+            if s.validate().is_err() {
+                s.debug_url = d.debug_url;
+            }
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    /// Mock backend, nothing to connect to.
+    Offline,
+    Connected {
+        channel_id: String,
+    },
+    NotSignedIn,
+    ChromeUnreachable(String),
+}
+
+impl ConnectionStatus {
+    pub fn from_check(r: CoreResult<String>) -> Self {
+        match r {
+            Ok(channel_id) => Self::Connected { channel_id },
+            Err(CoreError::AuthRequired) => Self::NotSignedIn,
+            Err(e) => Self::ChromeUnreachable(e.to_string()),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Offline => "Mock backend (offline)".into(),
+            Self::Connected { channel_id } => format!("Connected to channel {channel_id}"),
+            Self::NotSignedIn => "Chrome reachable, but not signed in to YouTube Studio".into(),
+            Self::ChromeUnreachable(e) => format!("Chrome not reachable: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_pairs() {
+        let s = Settings {
+            backend: BackendMode::Studio,
+            debug_url: "http://127.0.0.1:9333".into(),
+            max_concurrent: 3,
+            chunk_size: 8 * 1024 * 1024,
+            delete_local_default: true,
+            grace_period_secs: 60,
+            use_recycle_bin: false,
+            chrome_path: "C:/chrome.exe".into(),
+            chrome_profile_dir: "D:/prof".into(),
+        };
+        let pairs = s.to_pairs();
+        let back = Settings::from_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str())));
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn invalid_values_fall_back() {
+        let s = Settings::from_pairs([
+            ("max_concurrent", "0"),
+            ("chunk_size", "1000"),
+            ("backend", "weird"),
+            ("grace_period_secs", "-5"),
+        ]);
+        let d = Settings::default();
+        assert_eq!(s.max_concurrent, d.max_concurrent);
+        assert_eq!(s.chunk_size, d.chunk_size);
+        assert_eq!(s.backend, BackendMode::Mock);
+        assert_eq!(s.grace_period_secs, d.grace_period_secs);
+    }
+
+    #[test]
+    fn validate_rejects() {
+        let mut s = Settings::default();
+        assert!(s.validate().is_ok());
+        s.debug_url = "localhost:9222".into();
+        assert!(s.validate().is_err());
+        s = Settings {
+            chunk_size: 300 * 1024,
+            ..Default::default()
+        };
+        assert!(s.validate().is_err());
+        s = Settings {
+            max_concurrent: 9,
+            ..Default::default()
+        };
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn applies_to_queue() {
+        let s = Settings {
+            max_concurrent: 4,
+            grace_period_secs: 10,
+            use_recycle_bin: false,
+            ..Default::default()
+        };
+        let c = s.queue_config();
+        assert_eq!(c.max_concurrent, 4);
+        assert_eq!(c.deletion.grace_period_secs, 10);
+        assert!(!c.deletion.use_recycle_bin);
+    }
+
+    #[test]
+    fn status_mapping() {
+        assert_eq!(
+            ConnectionStatus::from_check(Err(CoreError::AuthRequired)),
+            ConnectionStatus::NotSignedIn
+        );
+        assert!(matches!(
+            ConnectionStatus::from_check(Err(CoreError::Driver("refused".into()))),
+            ConnectionStatus::ChromeUnreachable(_)
+        ));
+        assert_eq!(
+            ConnectionStatus::from_check(Ok("UC1".into())),
+            ConnectionStatus::Connected {
+                channel_id: "UC1".into()
+            }
+        );
+    }
+}
