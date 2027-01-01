@@ -1,0 +1,63 @@
+# DriveYT status
+
+DriveYT is a native desktop wrapper of YouTube Studio that makes a channel feel like a video drive. It drives the user's own signed-in Chrome session on studio.youtube.com through CDP and youtubei/v1 calls made inside the page. It does not use the YouTube Data API.
+
+## Implemented
+
+### crates/core (pure domain, no UI, no browser)
+- Models: Profile, Video, Folder, UploadJob, NewUploadJob, JobEvent, Visibility, UploadState.
+- SQLite store (rusqlite bundled, migrations via `user_version`): profiles, folder tree (cycle-checked moves, case-insensitive sibling names, per-folder auto-delete with inheritance), folder membership, video cache with search/filter/sort/paging, upload jobs and events, playlist mirror table, rate state, settings.
+- Upload queue state machine (`queue.rs`): queued, uploading, created, metadata_set, processing, verified, local_deleted, plus failed, blocked_auth, blocked_limit, cancelled. Resumable uploads with crash resume, backoff retries, concurrency limit, circuit breaker, pause/resume, live config updates.
+- Verification rules (`verification.rs`) and safe local deletion (`deletion.rs`): fresh recheck, 24 h grace period, size match, recycle bin by default.
+- Rate limiter (`rate_limit.rs`): token buckets per action class, daily upload cap, YouTube-reported limit blocks, jitter, persisted daily state.
+- Media probe (`media.rs`): MP4/MOV duration.
+- Thumbnails (`thumbnails.rs`): validation and local cache.
+- Settings (`settings.rs`), view-model helpers (`viewmodel.rs`), folder tree helpers (`folders.rs`).
+- `StudioDriver` trait and `MockDriver` (uploads, processing, playlists, delete, thumbnails, session states, injected failures).
+- `AppService` facade: video list and refresh, folders and counts, Unfiled view, breadcrumbs, playlist mirroring (link/unlink/resync), bulk ops, metadata and thumbnail edits, enqueue with job editing, queue snapshot and control, settings, connection polling, events.
+
+### crates/studio (CDP driver)
+- `CdpStudioDriver` over chromiumoxide, connecting to Chrome on a debug port (default `http://127.0.0.1:9222`).
+- In-page bridge `window.__driveyt` (`bridge.js`): youtubei/v1 calls with SAPISIDHASH auth, resumable upload start/query/chunk.
+- `payloads.rs`: all endpoint names and bodies, lenient parsing, error mapping to `CoreError`.
+- `launch.rs`: Chrome command line with a dedicated DriveYT profile. `thumbs.rs`: allowlisted thumbnail fetcher.
+
+### crates/app (Slint, thin)
+- Pages: sidebar (folder tree, Unfiled, breadcrumb, playlist link), video list (paging, search, filters, sort, checkboxes, thumbnails), details editor, upload queue (progress, inline job editor, pause banner, OS file drop), settings (connection, Chrome launch).
+- Components: bulk bar, job editor. Drag video rows and folders onto sidebar folders.
+- Glue only in `glue.rs`; decisions live in `core::viewmodel`.
+
+## How to run
+
+All cargo commands use `CARGO_TARGET_DIR=E:/driveyt-target`.
+
+- Mock mode (default, in-memory data, 137 sample videos):
+  `cargo run -p app -- --mock`
+- CDP mode: start Chrome with remote debugging (Settings page "Launch Chrome (DriveYT profile)" or the printed command), sign in to Studio, then
+  `cargo run -p app -- --cdp [http://127.0.0.1:9222]` or set `DRIVEYT_CDP`. Data lives in `%APPDATA%/DriveYT`.
+- Tests: `cargo test --workspace`.
+
+## What was tested
+- Core unit tests and `crates/core/tests/end_to_end.rs` with MockDriver, fake clock, temp files and SQLite (queue lifecycle, crash resume, verification, deletion, limits, folders, playlists, bulk ops, restart persistence).
+- Studio unit tests on fixture JSON only (payload building, parsing variance, error mapping, launch args, URL allowlist).
+- App: build, clippy, and a short `--mock` launch without panic. No clicking through the UI.
+
+## Untested against the real Studio (needs a consented live test)
+Use a throwaway video and only with the user's explicit consent:
+1. Connect to Chrome and detect the signed-in channel.
+2. List videos and read processing fields from `list_creator_videos`/`get_creator_videos`.
+3. Resumable upload start/query/chunk headers and `upload/createvideo` body.
+4. `metadata_update` for title/description/visibility, and the thumbnail `videoStill` body.
+5. Processing verification signals on a freshly uploaded video.
+6. `video/delete`.
+7. `playlist/create`, `browse/edit_playlist`, `creator/list_creator_playlist_videos`, `playlist/delete`.
+8. Real quota, auth-expired and signed-out responses.
+9. Manual UI pass: drag and drop (files, videos, folders), bulk bar, job editor, settings and Chrome launch.
+See `docs/studio/unverified.md` for the guessed shapes.
+
+## Pending
+- cdp-upload-error-mapping: route resumable upload and createvideo responses through `payloads::check_response`, handle 308 and Range leniently, fixture tests.
+- app-headless-smoke: Slint testing-backend smoke test of the glue with MockDriver.
+- queue-job-diagnostics-ui: per-job diagnostics (duration, error, attempts, next attempt, pending reason, events) and `job_events(id)`, shown in the queue page.
+- unfiled-drop-and-folder-dnd-rules: Unfiled row accepts video drops as "remove from folder"; viewmodel tests for folder/video drop decisions.
+- mkv-webm-duration-probe: EBML duration probe and composite probe by signature.
