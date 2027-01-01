@@ -1,6 +1,6 @@
 use std::cell::RefCell;
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,6 +37,7 @@ struct UiState {
     checked: BTreeSet<String>,
     page_ids: Vec<String>,
     folder_ids: Vec<i64>,
+    thumb_tried: HashSet<String>,
 }
 
 fn visibility_at(i: i32) -> Visibility {
@@ -49,6 +50,10 @@ fn visibility_index(v: Visibility) -> i32 {
 
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
+}
+
+fn load_image(path: Option<&Path>) -> Option<slint::Image> {
+    path.and_then(|p| slint::Image::load_from_path(p).ok())
 }
 
 fn date_text(ts: Option<i64>) -> String {
@@ -161,22 +166,37 @@ impl Ctx {
         };
         let checked = self.state.borrow().checked.clone();
         self.state.borrow_mut().page_ids = page.rows.iter().map(|r| r.id.clone()).collect();
+        let missing: Vec<String> = {
+            let mut s = self.state.borrow_mut();
+            page.rows
+                .iter()
+                .filter(|r| r.thumbnail_path.is_none() && r.thumbnail_url.is_some())
+                .filter(|r| s.thumb_tried.insert(r.id.clone()))
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        self.fetch_thumbnails(missing);
         let items = page
             .rows
             .into_iter()
-            .map(|r| VideoItem {
-                checked: checked.contains(&r.id),
-                id: r.id.into(),
-                title: r.title.into(),
-                visibility: r.visibility.as_str().into(),
-                duration: r.duration_text.into(),
-                status: r.status.unwrap_or_default().into(),
-                views: r
-                    .view_count
-                    .map(|v| v.to_string())
-                    .unwrap_or_default()
-                    .into(),
-                published: date_text(r.published_at).into(),
+            .map(|r| {
+                let thumb = load_image(r.thumbnail_path.as_deref());
+                VideoItem {
+                    has_thumb: thumb.is_some(),
+                    thumb: thumb.unwrap_or_default(),
+                    checked: checked.contains(&r.id),
+                    id: r.id.into(),
+                    title: r.title.into(),
+                    visibility: r.visibility.as_str().into(),
+                    duration: r.duration_text.into(),
+                    status: r.status.unwrap_or_default().into(),
+                    views: r
+                        .view_count
+                        .map(|v| v.to_string())
+                        .unwrap_or_default()
+                        .into(),
+                    published: date_text(r.published_at).into(),
+                }
             })
             .collect();
         w.set_videos(model(items));
@@ -185,6 +205,19 @@ impl Ctx {
         w.set_total_text(format!("{} videos", page.total).into());
         self.sync_selection();
         self.load_details();
+    }
+
+    fn fetch_thumbnails(&self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let svc = self.service.clone();
+        let weak = self.window.clone();
+        self.rt.spawn(async move {
+            if svc.fetch_thumbnails(&ids).await > 0 {
+                let _ = weak.upgrade_in_event_loop(|_| with_ctx(|c| c.load_videos()));
+            }
+        });
     }
 
     fn sync_selection(&self) {
@@ -270,7 +303,10 @@ impl Ctx {
                 .into(),
         );
         if let Some(v) = video {
+            let thumb = load_image(self.service.thumbnail_path(&v.id).as_deref());
             w.set_details(VideoDetails {
+                has_thumb: thumb.is_some(),
+                thumb: thumb.unwrap_or_default(),
                 id: v.id.into(),
                 title: v.title.into(),
                 description: v.description.into(),
@@ -614,6 +650,29 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, label: St
             for s in [UploadState::BlockedAuth, UploadState::BlockedLimit] {
                 c.report(c.service.unblock(s));
             }
+        })
+    });
+    window.on_change_thumbnail(|id| {
+        let Some(file) = rfd::FileDialog::new()
+            .add_filter("Images", &["jpg", "jpeg", "png"])
+            .pick_file()
+        else {
+            return;
+        };
+        with_ctx(|c| {
+            let svc = c.service.clone();
+            let weak = c.window.clone();
+            let id = id.to_string();
+            c.status("Uploading thumbnail...");
+            c.rt.spawn(async move {
+                let r = svc.set_thumbnail(&id, &file).await;
+                let _ = weak.upgrade_in_event_loop(move |w| {
+                    w.set_status_text(match r {
+                        Ok(()) => "Thumbnail updated".into(),
+                        Err(e) => format!("Thumbnail failed: {e}").into(),
+                    });
+                });
+            });
         })
     });
     window.on_save_details(|id, title, desc, vis| {

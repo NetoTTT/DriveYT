@@ -1,5 +1,6 @@
 use driveyt_core::driver::{ProcessingInfo, VideoMetadata, VideoPage};
 use driveyt_core::models::{Video, Visibility};
+use driveyt_core::thumbnails::ThumbnailImage;
 use driveyt_core::{CoreError, CoreResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -132,6 +133,19 @@ pub fn metadata_update(video_id: &str, meta: &VideoMetadata) -> Value {
         "title": { "newTitle": meta.title },
         "description": { "newDescription": meta.description },
         "privacy": { "newPrivacy": privacy_str(meta.visibility) },
+    })
+}
+
+/// Custom thumbnail upload through metadata_update. Shape is unverified against a live save.
+pub fn metadata_update_thumbnail(video_id: &str, image: &ThumbnailImage) -> Value {
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+    json!({
+        "externalVideoId": video_id,
+        "videoStill": {
+            "operation": "UPLOAD_CUSTOM_THUMBNAIL",
+            "image": { "dataUri": format!("data:{};base64,{data}", image.format.mime()) },
+        },
     })
 }
 
@@ -456,6 +470,7 @@ mod tests {
 
     const LIST: &str = include_str!("../tests/fixtures/list_creator_videos.json");
     const GET: &str = include_str!("../tests/fixtures/get_creator_videos_processing.json");
+    const THUMB: &str = include_str!("../tests/fixtures/metadata_update_thumbnail.json");
     const PLAYLISTS: &str = include_str!("../tests/fixtures/list_creator_playlists.json");
 
     #[test]
@@ -543,6 +558,17 @@ mod tests {
         assert_eq!(b["title"]["newTitle"], "T");
         assert_eq!(b["description"]["newDescription"], "D");
         assert_eq!(b["privacy"]["newPrivacy"], "VIDEO_PRIVACY_UNLISTED");
+    }
+
+    #[test]
+    fn thumbnail_update_body_matches_fixture() {
+        let img = driveyt_core::thumbnails::validate_thumbnail_bytes(
+            "t.png",
+            vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0],
+        )
+        .unwrap();
+        let expected: Value = serde_json::from_str(THUMB).unwrap();
+        assert_eq!(metadata_update_thumbnail("v1", &img), expected);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::models::{
 use crate::queue::{Clock, LocalFs, QueueConfig, RealFs, SystemClock, UploadQueue};
 use crate::rate_limit::{ActionClass, RateLimiter};
 use crate::store::{Store, VideoQuery, VideoSort};
+use crate::thumbnails::{ThumbnailCache, load_thumbnail};
 
 mod bulk;
 pub use bulk::{BulkItemResult, BulkReport};
@@ -67,6 +68,7 @@ pub struct VideoRow {
     pub visibility: Visibility,
     pub duration_text: String,
     pub thumbnail_url: Option<String>,
+    pub thumbnail_path: Option<PathBuf>,
     pub status: Option<String>,
     pub view_count: Option<u64>,
     pub published_at: Option<Timestamp>,
@@ -208,6 +210,7 @@ pub struct AppService {
     limiter: Arc<RateLimiter>,
     subscribers: Mutex<Vec<Sender<ServiceEvent>>>,
     synced: AtomicBool,
+    thumbnails: Option<Arc<ThumbnailCache>>,
 }
 
 impl AppService {
@@ -255,7 +258,17 @@ impl AppService {
             limiter,
             subscribers: Mutex::default(),
             synced: AtomicBool::new(false),
+            thumbnails: None,
         }
+    }
+
+    pub fn with_thumbnail_cache(mut self, cache: ThumbnailCache) -> Self {
+        self.set_thumbnail_cache(cache);
+        self
+    }
+
+    pub fn set_thumbnail_cache(&mut self, cache: ThumbnailCache) {
+        self.thumbnails = Some(Arc::new(cache));
     }
 
     pub fn profile(&self) -> ProfileId {
@@ -367,6 +380,7 @@ impl AppService {
                 .map(|v| {
                     let folder_ids = s.folders_of_video(self.profile, &v.id)?;
                     Ok(VideoRow {
+                        thumbnail_path: self.thumbnail_path(&v.id),
                         duration_text: format_duration(v.duration_secs),
                         id: v.id,
                         title: v.title,
@@ -419,6 +433,56 @@ impl AppService {
             v.visibility = meta.visibility;
             s.upsert_videos(self.profile, &[v])
         })?;
+        self.emit(ServiceEvent::VideosChanged);
+        Ok(())
+    }
+
+    // Thumbnails
+
+    pub fn thumbnail_path(&self, id: &str) -> Option<PathBuf> {
+        self.thumbnails.as_ref()?.cached(id)
+    }
+
+    /// Returns the local thumbnail file, downloading it into the cache if needed.
+    pub async fn fetch_thumbnail(&self, id: &str) -> CoreResult<Option<PathBuf>> {
+        let Some(cache) = self.thumbnails.as_ref() else {
+            return Ok(None);
+        };
+        if let Some(p) = cache.cached(id) {
+            return Ok(Some(p));
+        }
+        let url = self.with_store(|s| {
+            Ok(s.get_video(self.profile, id)
+                .ok()
+                .and_then(|v| v.thumbnail_url))
+        })?;
+        match url.filter(|u| !u.is_empty()) {
+            Some(u) => cache.get_or_fetch(id, &u).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Fetches missing thumbnails for `ids`; returns how many are now cached. Failures are skipped.
+    pub async fn fetch_thumbnails(&self, ids: &[VideoId]) -> usize {
+        let mut n = 0;
+        for id in ids {
+            if matches!(self.fetch_thumbnail(id).await, Ok(Some(_))) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub async fn set_thumbnail(&self, id: &str, path: &Path) -> CoreResult<()> {
+        let image = load_thumbnail(path)?;
+        self.acquire(ActionClass::Write)?;
+        let id = id.to_string();
+        self.driver
+            .set_thumbnail(&id, &path.to_string_lossy())
+            .await?;
+        if let Some(cache) = &self.thumbnails {
+            cache.store(&id, &image.bytes)?;
+        }
         self.emit(ServiceEvent::VideosChanged);
         Ok(())
     }
@@ -1293,6 +1357,60 @@ mod tests {
             .fail_next(MockOp::Delete, crate::driver::MockFailure::Transient);
         assert!(block(env.svc.delete_videos(&["b".into()], true)).is_err());
         assert!(env.svc.video("b").is_ok());
+    }
+
+    #[test]
+    fn thumbnails_fetch_cache_and_set() {
+        use crate::thumbnails::tests::{FakeFetcher, JPEG, PNG};
+        let mut vids = sample();
+        vids[0].thumbnail_url = Some("https://img/a.jpg".into());
+        let mut env = env_with(vids, "thumbs");
+        assert_eq!(block(env.svc.fetch_thumbnail("a")).unwrap(), None);
+        let fetcher = Arc::new(FakeFetcher::default());
+        fetcher
+            .responses
+            .lock()
+            .unwrap()
+            .insert("https://img/a.jpg".into(), JPEG.to_vec());
+        let cache_dir = env.dir.join("cache");
+        env.svc
+            .set_thumbnail_cache(ThumbnailCache::new(&cache_dir, fetcher.clone()));
+        block(env.svc.refresh_videos()).unwrap();
+
+        let ids: Vec<VideoId> = vec!["a".into(), "b".into()];
+        assert_eq!(block(env.svc.fetch_thumbnails(&ids)), 1);
+        assert_eq!(block(env.svc.fetch_thumbnails(&ids)), 1);
+        assert_eq!(fetcher.calls.lock().unwrap().len(), 1);
+        let page = env.svc.cached_videos(&VideoListRequest::default()).unwrap();
+        let a = page.rows.iter().find(|r| r.id == "a").unwrap();
+        assert!(a.thumbnail_path.as_ref().unwrap().starts_with(&cache_dir));
+        assert!(
+            page.rows
+                .iter()
+                .find(|r| r.id == "b")
+                .unwrap()
+                .thumbnail_path
+                .is_none()
+        );
+
+        let bad = env.dir.join("t.gif");
+        std::fs::write(&bad, PNG).unwrap();
+        assert!(matches!(
+            block(env.svc.set_thumbnail("b", &bad)),
+            Err(CoreError::Invalid(_))
+        ));
+        assert_eq!(env.driver.calls(MockOp::Thumbnail), 0);
+
+        let good = env.dir.join("t.png");
+        std::fs::write(&good, PNG).unwrap();
+        let rx = env.svc.subscribe();
+        block(env.svc.set_thumbnail("a", &good)).unwrap();
+        assert_eq!(env.driver.thumbnail_of("a").unwrap().bytes, PNG);
+        let p = env.svc.thumbnail_path("a").unwrap();
+        assert_eq!(p.extension().unwrap(), "png");
+        assert_eq!(std::fs::read(p).unwrap(), PNG);
+        assert!(rx.try_iter().any(|e| e == ServiceEvent::VideosChanged));
+        assert!(block(env.svc.set_thumbnail("zzz", &good)).is_err());
     }
 
     #[test]

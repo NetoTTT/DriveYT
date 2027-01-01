@@ -9,12 +9,28 @@ export component DetailsEditor inherits Panel {
     callback save(string, string, string, int);
     callback remove-from-folder(string);
     callback delete-video(string);
+    callback change-thumbnail(string);
     property <bool> confirming: false;
 
     if !root.has-selection: Text { text: "Select a video"; color: #888; }
     if root.has-selection: VerticalLayout {
         spacing: 6px;
-        Text { text: root.details.id + "  " + root.details.status; color: #555; font-size: 11px; }
+        HorizontalLayout {
+            spacing: 6px;
+            Rectangle {
+                width: 160px;
+                height: 90px;
+                background: #ddd;
+                if root.details.has-thumb: Image { source: root.details.thumb; width: parent.width; height: parent.height; image-fit: contain; }
+                if !root.details.has-thumb: Text { text: "No thumbnail"; color: #888; }
+            }
+            VerticalLayout {
+                alignment: start;
+                spacing: 4px;
+                Text { text: root.details.id + "  " + root.details.status; color: #555; font-size: 11px; wrap: word-wrap; }
+                Button { text: "Change thumbnail"; clicked => { root.change-thumbnail(root.details.id); } }
+            }
+        }
         title-edit := LineEdit { text: root.details.title; }
         desc-edit := TextEdit { text: root.details.description; height: 120px; }
         vis := ComboBox { model: ["Private", "Unlisted", "Public"]; current-index: root.details.visibility-index; }

@@ -385,6 +385,17 @@ impl StudioDriver for CdpStudioDriver {
         payloads::check_metadata_update(&body)
     }
 
+    async fn set_thumbnail(&self, id: &VideoId, path: &str) -> CoreResult<()> {
+        let image = driveyt_core::thumbnails::load_thumbnail(std::path::Path::new(path))?;
+        let body = self
+            .call(
+                payloads::METADATA_UPDATE,
+                &payloads::metadata_update_thumbnail(id, &image),
+            )
+            .await?;
+        payloads::check_metadata_update(&body)
+    }
+
     async fn processing_status(&self, id: &VideoId) -> CoreResult<ProcessingInfo> {
         Ok(self.raw_video(id).await?.processing_info())
     }

@@ -78,6 +78,13 @@ export component VideoList inherits Panel {
                     checked: v.checked;
                     toggled => { root.toggle-check(v.id, self.checked); }
                 }
+                Rectangle {
+                    width: 64px;
+                    height: 36px;
+                    y: 2px;
+                    background: #e4e4e4;
+                    if v.has-thumb: Image { source: v.thumb; width: parent.width; height: parent.height; image-fit: cover; }
+                }
                 VerticalLayout {
                     horizontal-stretch: 1;
                     alignment: center;

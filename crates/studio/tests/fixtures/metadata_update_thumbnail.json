@@ -1,0 +1,9 @@
+{
+  "externalVideoId": "v1",
+  "videoStill": {
+    "operation": "UPLOAD_CUSTOM_THUMBNAIL",
+    "image": {
+      "dataUri": "data:image/png;base64,iVBORw0KGgoAAA=="
+    }
+  }
+}

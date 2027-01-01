@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use driveyt_core::models::{Video, Visibility};
-use driveyt_core::{AppService, MockDriver, Store, StudioDriver};
-use driveyt_studio::CdpStudioDriver;
+use driveyt_core::{AppService, MockDriver, Store, StudioDriver, ThumbnailCache};
+use driveyt_studio::{CdpStudioDriver, HttpThumbnailFetcher};
 
 slint::include_modules!();
 
@@ -58,33 +58,37 @@ fn mock_driver() -> MockDriver {
     driver.with_chunk_size(2 * 1024 * 1024).with_polls(3)
 }
 
-fn data_path() -> PathBuf {
+fn data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("DriveYT");
     let _ = std::fs::create_dir_all(&dir);
-    dir.join("driveyt.db")
+    dir
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (driver, store, label): (Arc<dyn StudioDriver>, Store, String) = match parse_backend() {
-        Backend::Mock => (
-            Arc::new(mock_driver()),
-            Store::open_in_memory()?,
-            "Mock driver (no YouTube access)".into(),
-        ),
-        Backend::Cdp(url) => (
-            Arc::new(CdpStudioDriver::new(url.clone())),
-            Store::open(data_path())?,
-            format!("Studio over CDP at {url}"),
-        ),
-    };
+    let (driver, store, thumbs_dir, label): (Arc<dyn StudioDriver>, Store, PathBuf, String) =
+        match parse_backend() {
+            Backend::Mock => (
+                Arc::new(mock_driver()),
+                Store::open_in_memory()?,
+                std::env::temp_dir().join("driveyt-mock-thumbnails"),
+                "Mock driver (no YouTube access)".into(),
+            ),
+            Backend::Cdp(url) => (
+                Arc::new(CdpStudioDriver::new(url.clone())),
+                Store::open(data_dir().join("driveyt.db"))?,
+                data_dir().join("thumbnails"),
+                format!("Studio over CDP at {url}"),
+            ),
+        };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let service = Arc::new(AppService::new(driver, store)?);
+    let cache = ThumbnailCache::new(thumbs_dir, Arc::new(HttpThumbnailFetcher::default()));
+    let service = Arc::new(AppService::new(driver, store)?.with_thumbnail_cache(cache));
     let window = MainWindow::new()?;
     glue::wire(&window, service, runtime.handle().clone(), label);
     window.run()?;

@@ -107,6 +107,8 @@ pub trait StudioDriver: Send + Sync {
         playlist_id: &str,
         video_ids: &[VideoId],
     ) -> CoreResult<()>;
+    /// Uploads a custom thumbnail (jpg/png, <= 2 MB) read from `path`.
+    async fn set_thumbnail(&self, id: &VideoId, path: &str) -> CoreResult<()>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,6 +123,7 @@ pub enum MockOp {
     CreatePlaylist,
     AddToPlaylist,
     RemoveFromPlaylist,
+    Thumbnail,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +165,7 @@ struct MockState {
     next_id: u64,
     deleted: Vec<VideoId>,
     playlists: Vec<(PlaylistInfo, Vec<VideoId>)>,
+    thumbnails: HashMap<VideoId, crate::thumbnails::ThumbnailImage>,
 }
 
 #[derive(Debug)]
@@ -256,6 +260,10 @@ impl MockDriver {
             .iter()
             .find(|(p, _)| p.id == id)
             .map(|(_, v)| v.clone())
+    }
+
+    pub fn thumbnail_of(&self, video: &str) -> Option<crate::thumbnails::ThumbnailImage> {
+        self.state.lock().unwrap().thumbnails.get(video).cloned()
     }
 
     pub fn session_count(&self) -> usize {
@@ -460,6 +468,16 @@ impl StudioDriver for MockDriver {
             .ok_or_else(|| CoreError::NotFound(playlist_id.into()))?;
         vids.retain(|v| !video_ids.contains(v));
         p.video_count = Some(vids.len() as u64);
+        Ok(())
+    }
+
+    async fn set_thumbnail(&self, id: &VideoId, path: &str) -> CoreResult<()> {
+        let image = crate::thumbnails::load_thumbnail(std::path::Path::new(path))?;
+        let mut st = self.enter(MockOp::Thumbnail)?;
+        if !self.videos.iter().any(|v| &v.id == id) && !st.polls_left.contains_key(id) {
+            return Err(CoreError::NotFound(id.clone()));
+        }
+        st.thumbnails.insert(id.clone(), image);
         Ok(())
     }
 }

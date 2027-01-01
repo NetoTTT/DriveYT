@@ -7,6 +7,7 @@ pub mod queue;
 pub mod rate_limit;
 pub mod service;
 pub mod store;
+pub mod thumbnails;
 pub mod verification;
 
 pub use deletion::{DeleteDecision, DeletionPolicy};
@@ -22,4 +23,5 @@ pub use service::{
 };
 pub use store::Store;
 pub use store::{VideoQuery, VideoSort};
+pub use thumbnails::{ThumbnailCache, ThumbnailFetcher};
 pub use verification::{Verdict, VerificationRules};
