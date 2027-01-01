@@ -1,7 +1,53 @@
+import { Button, LineEdit, ListView } from "std-widgets.slint";
 import { Panel } from "../components/panel.slint";
+import { FolderItem } from "../types.slint";
 
 export component Sidebar inherits Panel {
     title: "Folders";
-    Text { text: "No folders yet"; color: #888; }
-    Rectangle { }
+    in property <[FolderItem]> folders;
+    in property <int> selected-folder: -1;
+    callback select-folder(int);
+    callback create-folder(string);
+    callback rename-folder(int, string);
+    callback delete-folder(int);
+    callback add-selected-to-folder(int);
+
+    Rectangle {
+        height: 26px;
+        background: root.selected-folder == -1 ? #dde8ff : transparent;
+        Text { x: 6px; text: "All videos"; vertical-alignment: center; }
+        TouchArea { clicked => { root.select-folder(-1); } }
+    }
+    ListView {
+        vertical-stretch: 1;
+        for f in root.folders: Rectangle {
+            height: 26px;
+            background: root.selected-folder == f.id ? #dde8ff : transparent;
+            Text { x: 6px + f.depth * 14px; text: f.name; vertical-alignment: center; }
+            TouchArea { clicked => { root.select-folder(f.id); } }
+        }
+    }
+    name-edit := LineEdit { placeholder-text: "Folder name"; }
+    HorizontalLayout {
+        spacing: 4px;
+        Button {
+            text: "New";
+            clicked => { root.create-folder(name-edit.text); name-edit.text = ""; }
+        }
+        Button {
+            text: "Rename";
+            enabled: root.selected-folder >= 0;
+            clicked => { root.rename-folder(root.selected-folder, name-edit.text); name-edit.text = ""; }
+        }
+        Button {
+            text: "Delete";
+            enabled: root.selected-folder >= 0;
+            clicked => { root.delete-folder(root.selected-folder); }
+        }
+    }
+    Button {
+        text: "Add selected video here";
+        enabled: root.selected-folder >= 0;
+        clicked => { root.add-selected-to-folder(root.selected-folder); }
+    }
 }

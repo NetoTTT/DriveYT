@@ -1,16 +1,74 @@
 import { Sidebar } from "pages/sidebar.slint";
 import { VideoList } from "pages/video_list.slint";
 import { UploadQueue } from "pages/upload_queue.slint";
+import { DetailsEditor } from "pages/details.slint";
+import { FolderItem, VideoItem, JobItem, VideoDetails } from "types.slint";
+
+export { FolderItem, VideoItem, JobItem, VideoDetails }
 
 export component MainWindow inherits Window {
     title: "DriveYT";
-    preferred-width: 1100px;
-    preferred-height: 700px;
-    HorizontalLayout {
+    preferred-width: 1280px;
+    preferred-height: 760px;
+
+    in property <[FolderItem]> folders;
+    in property <int> selected-folder: -1;
+    in property <[VideoItem]> videos;
+    in property <string> selected-video;
+    in property <int> page;
+    in property <int> page-count;
+    in property <string> total-text;
+    in property <bool> busy;
+    in property <[JobItem]> jobs;
+    in property <string> queue-summary;
+    in property <VideoDetails> details;
+    in property <bool> has-selection;
+    in property <string> status-text;
+
+    callback select-folder <=> sidebar.select-folder;
+    callback create-folder <=> sidebar.create-folder;
+    callback rename-folder <=> sidebar.rename-folder;
+    callback delete-folder <=> sidebar.delete-folder;
+    callback add-selected-to-folder <=> sidebar.add-selected-to-folder;
+    callback select-video <=> list.select-video;
+    callback query-changed <=> list.query-changed;
+    callback page-requested <=> list.page-requested;
+    callback refresh <=> list.refresh;
+    callback pick-files <=> queue.pick-files;
+    callback pick-folder <=> queue.pick-folder;
+    callback retry-job <=> queue.retry;
+    callback cancel-job <=> queue.cancel;
+    callback clear-finished <=> queue.clear-finished;
+    callback unblock <=> queue.unblock;
+    callback save-details <=> editor.save;
+    callback remove-from-folder <=> editor.remove-from-folder;
+
+    VerticalLayout {
         padding: 8px;
-        spacing: 8px;
-        Sidebar { width: 220px; }
-        VideoList { horizontal-stretch: 1; }
-        UploadQueue { width: 280px; }
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            sidebar := Sidebar {
+                width: 220px;
+                folders: root.folders;
+                selected-folder: root.selected-folder;
+            }
+            list := VideoList {
+                horizontal-stretch: 1;
+                videos: root.videos;
+                selected-video: root.selected-video;
+                page: root.page;
+                page-count: root.page-count;
+                total-text: root.total-text;
+                busy: root.busy;
+            }
+            VerticalLayout {
+                width: 320px;
+                spacing: 8px;
+                editor := DetailsEditor { details: root.details; has-selection: root.has-selection; }
+                queue := UploadQueue { vertical-stretch: 1; jobs: root.jobs; summary: root.queue-summary; }
+            }
+        }
+        Text { text: root.status-text; color: #555; }
     }
 }

@@ -1,0 +1,34 @@
+export struct FolderItem {
+    id: int,
+    name: string,
+    depth: int,
+}
+
+export struct VideoItem {
+    id: string,
+    title: string,
+    visibility: string,
+    duration: string,
+    status: string,
+    views: string,
+    published: string,
+}
+
+export struct JobItem {
+    id: int,
+    title: string,
+    state: string,
+    progress: float,
+    error: string,
+    can-retry: bool,
+    can-cancel: bool,
+}
+
+export struct VideoDetails {
+    id: string,
+    title: string,
+    description: string,
+    visibility-index: int,
+    thumbnail-url: string,
+    status: string,
+}

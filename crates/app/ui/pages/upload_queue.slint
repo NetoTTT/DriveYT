@@ -1,7 +1,45 @@
+import { Button, CheckBox, ComboBox, ListView, ProgressIndicator } from "std-widgets.slint";
 import { Panel } from "../components/panel.slint";
+import { JobItem } from "../types.slint";
 
 export component UploadQueue inherits Panel {
     title: "Upload queue";
-    Text { text: "Queue is empty"; color: #888; }
-    Rectangle { }
+    in property <[JobItem]> jobs;
+    in property <string> summary;
+    callback pick-files(int, bool);
+    callback pick-folder(int, bool);
+    callback retry(int);
+    callback cancel(int);
+    callback clear-finished();
+    callback unblock();
+
+    vis := ComboBox { model: ["Private", "Unlisted", "Public"]; }
+    del := CheckBox { text: "Delete local file after verified"; }
+    HorizontalLayout {
+        spacing: 4px;
+        Button { text: "Add files"; clicked => { root.pick-files(vis.current-index, del.checked); } }
+        Button { text: "Add folder"; clicked => { root.pick-folder(vis.current-index, del.checked); } }
+    }
+    Text { text: root.summary; color: #555; font-size: 11px; }
+    ListView {
+        vertical-stretch: 1;
+        for j in root.jobs: VerticalLayout {
+            padding: 4px;
+            spacing: 2px;
+            Text { text: j.title; overflow: elide; }
+            ProgressIndicator { progress: j.progress; height: 6px; }
+            HorizontalLayout {
+                spacing: 4px;
+                Text { text: j.state; color: #555; horizontal-stretch: 1; vertical-alignment: center; }
+                if j.can-retry: Button { text: "Retry"; clicked => { root.retry(j.id); } }
+                if j.can-cancel: Button { text: "Cancel"; clicked => { root.cancel(j.id); } }
+            }
+            if j.error != "": Text { text: j.error; color: #b00; wrap: word-wrap; font-size: 11px; }
+        }
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        Button { text: "Clear finished"; clicked => { root.clear-finished(); } }
+        Button { text: "Resume blocked"; clicked => { root.unblock(); } }
+    }
 }

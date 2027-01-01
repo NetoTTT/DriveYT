@@ -1,0 +1,416 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use driveyt_core::driver::VideoMetadata;
+use driveyt_core::models::{UploadState, Visibility};
+use driveyt_core::{AppService, EnqueueOptions, ServiceEvent, VideoListRequest, VideoSort};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
+use tokio::runtime::Handle;
+
+use crate::{FolderItem, JobItem, MainWindow, VideoDetails, VideoItem};
+
+const VISIBILITIES: [Visibility; 3] = [
+    Visibility::Private,
+    Visibility::Unlisted,
+    Visibility::Public,
+];
+const SORTS: [VideoSort; 5] = [
+    VideoSort::PublishedDesc,
+    VideoSort::PublishedAsc,
+    VideoSort::TitleAsc,
+    VideoSort::TitleDesc,
+    VideoSort::ViewsDesc,
+];
+
+#[derive(Default)]
+struct UiState {
+    request: VideoListRequest,
+    selected: Option<String>,
+}
+
+fn visibility_at(i: i32) -> Visibility {
+    VISIBILITIES.get(i as usize).copied().unwrap_or_default()
+}
+
+fn visibility_index(v: Visibility) -> i32 {
+    VISIBILITIES.iter().position(|x| *x == v).unwrap_or(0) as i32
+}
+
+fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(items))
+}
+
+fn date_text(ts: Option<i64>) -> String {
+    let Some(ts) = ts else { return String::new() };
+    let days = ts.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+struct Ctx {
+    window: Weak<MainWindow>,
+    service: Arc<AppService>,
+    rt: Handle,
+    state: Rc<RefCell<UiState>>,
+}
+
+impl Ctx {
+    fn ui(&self) -> Option<MainWindow> {
+        self.window.upgrade()
+    }
+
+    fn status(&self, msg: impl Into<SharedString>) {
+        if let Some(w) = self.ui() {
+            w.set_status_text(msg.into());
+        }
+    }
+
+    fn report<T>(&self, r: driveyt_core::CoreResult<T>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.status(format!("Error: {e}"));
+                None
+            }
+        }
+    }
+
+    fn load_folders(&self) {
+        let Some(w) = self.ui() else { return };
+        if let Some(tree) = self.report(self.service.folder_tree()) {
+            let items = tree
+                .into_iter()
+                .map(|n| FolderItem {
+                    id: n.id as i32,
+                    name: n.name.into(),
+                    depth: n.depth as i32,
+                })
+                .collect();
+            w.set_folders(model(items));
+        }
+    }
+
+    fn load_videos(&self) {
+        let Some(w) = self.ui() else { return };
+        let req = self.state.borrow().request.clone();
+        let Some(page) = self.report(self.service.cached_videos(&req)) else {
+            return;
+        };
+        let items = page
+            .rows
+            .into_iter()
+            .map(|r| VideoItem {
+                id: r.id.into(),
+                title: r.title.into(),
+                visibility: r.visibility.as_str().into(),
+                duration: r.duration_text.into(),
+                status: r.status.unwrap_or_default().into(),
+                views: r
+                    .view_count
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+                    .into(),
+                published: date_text(r.published_at).into(),
+            })
+            .collect();
+        w.set_videos(model(items));
+        w.set_page(page.page as i32);
+        w.set_page_count(page.page_count as i32);
+        w.set_total_text(format!("{} videos", page.total).into());
+        self.load_details();
+    }
+
+    fn load_details(&self) {
+        let Some(w) = self.ui() else { return };
+        let selected = self.state.borrow().selected.clone();
+        let video = selected.and_then(|id| self.service.video(&id).ok());
+        w.set_has_selection(video.is_some());
+        w.set_selected_video(
+            video
+                .as_ref()
+                .map(|v| v.id.clone())
+                .unwrap_or_default()
+                .into(),
+        );
+        if let Some(v) = video {
+            w.set_details(VideoDetails {
+                id: v.id.into(),
+                title: v.title.into(),
+                description: v.description.into(),
+                visibility_index: visibility_index(v.visibility),
+                thumbnail_url: v.thumbnail_url.unwrap_or_default().into(),
+                status: v.status.unwrap_or_default().into(),
+            });
+        }
+    }
+
+    fn load_queue(&self) {
+        let Some(w) = self.ui() else { return };
+        let Some(snap) = self.report(self.service.queue_snapshot()) else {
+            return;
+        };
+        w.set_queue_summary(
+            format!(
+                "{} active, {} done, {} failed, {} blocked",
+                snap.active, snap.finished, snap.failed, snap.blocked
+            )
+            .into(),
+        );
+        let items = snap
+            .jobs
+            .into_iter()
+            .map(|j| JobItem {
+                id: j.id as i32,
+                title: j.title.into(),
+                state: j.state.as_str().into(),
+                progress: j.progress,
+                error: j.error.unwrap_or_default().into(),
+                can_retry: j.can_retry,
+                can_cancel: j.can_cancel,
+            })
+            .collect();
+        w.set_jobs(model(items));
+    }
+
+    fn handle(&self, ev: ServiceEvent) {
+        match ev {
+            ServiceEvent::VideosChanged => self.load_videos(),
+            ServiceEvent::FoldersChanged => {
+                self.load_folders();
+                self.load_videos();
+            }
+            ServiceEvent::QueueChanged => self.load_queue(),
+            ServiceEvent::Error(e) => self.status(format!("Error: {e}")),
+        }
+    }
+
+    fn refresh_remote(self: &Rc<Self>) {
+        let Some(w) = self.ui() else { return };
+        w.set_busy(true);
+        let svc = self.service.clone();
+        let weak = self.window.clone();
+        self.rt.spawn(async move {
+            let r = svc.refresh_videos().await;
+            let _ = weak.upgrade_in_event_loop(move |w| {
+                w.set_busy(false);
+                w.set_status_text(match r {
+                    Ok(n) => format!("Synced {n} videos").into(),
+                    Err(e) => format!("Sync failed: {e}").into(),
+                });
+            });
+        });
+    }
+
+    fn enqueue(&self, paths: Vec<PathBuf>, vis: i32, delete_local: bool, recursive: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        let folder_id = self.state.borrow().request.filter.folder_id;
+        let opts = EnqueueOptions {
+            folder_id,
+            visibility: visibility_at(vis),
+            delete_local_after: delete_local,
+            recursive,
+            ..Default::default()
+        };
+        if let Some(rep) = self.report(self.service.enqueue(&paths, &opts)) {
+            self.status(format!(
+                "Queued {}, skipped {}",
+                rep.added.len(),
+                rep.skipped.len()
+            ));
+        }
+    }
+}
+
+thread_local! {
+    static CTX: RefCell<Option<Rc<Ctx>>> = const { RefCell::new(None) };
+}
+
+fn with_ctx(f: impl FnOnce(&Rc<Ctx>)) {
+    CTX.with(|c| {
+        if let Some(ctx) = c.borrow().as_ref() {
+            f(ctx);
+        }
+    });
+}
+
+pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, label: String) {
+    let ctx = Rc::new(Ctx {
+        window: window.as_weak(),
+        service: service.clone(),
+        rt: rt.clone(),
+        state: Rc::default(),
+    });
+    CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+
+    window.on_select_folder(|id| {
+        with_ctx(|c| {
+            {
+                let mut s = c.state.borrow_mut();
+                s.request.filter.folder_id = (id >= 0).then_some(id as i64);
+                s.request.page = 0;
+            }
+            if let Some(w) = c.ui() {
+                w.set_selected_folder(id);
+            }
+            c.load_videos();
+        })
+    });
+    window.on_create_folder(|name| {
+        with_ctx(|c| {
+            let parent = c.state.borrow().request.filter.folder_id;
+            c.report(c.service.create_folder(parent, name.trim()));
+        })
+    });
+    window.on_rename_folder(|id, name| {
+        with_ctx(|c| {
+            c.report(c.service.rename_folder(id as i64, name.trim()));
+        })
+    });
+    window.on_delete_folder(|id| {
+        with_ctx(|c| {
+            if c.report(c.service.delete_folder(id as i64)).is_some() {
+                c.state.borrow_mut().request.filter.folder_id = None;
+                if let Some(w) = c.ui() {
+                    w.set_selected_folder(-1);
+                }
+                c.load_videos();
+            }
+        })
+    });
+    window.on_add_selected_to_folder(|id| {
+        with_ctx(|c| {
+            let sel = c.state.borrow().selected.clone();
+            if let Some(v) = sel {
+                c.report(c.service.add_videos_to_folder(id as i64, &[v]));
+            }
+        })
+    });
+    window.on_remove_from_folder(|vid| {
+        with_ctx(|c| {
+            let folder = c.state.borrow().request.filter.folder_id;
+            match folder {
+                Some(f) => {
+                    c.report(c.service.remove_videos_from_folder(f, &[vid.to_string()]));
+                }
+                None => c.status("Select a folder first"),
+            }
+        })
+    });
+    window.on_select_video(|id| {
+        with_ctx(|c| {
+            c.state.borrow_mut().selected = Some(id.to_string());
+            c.load_details();
+        })
+    });
+    window.on_query_changed(|text, vis, sort| {
+        with_ctx(|c| {
+            {
+                let mut s = c.state.borrow_mut();
+                let text = text.trim();
+                s.request.filter.search = (!text.is_empty()).then(|| text.to_string());
+                s.request.filter.visibility = (vis > 0).then(|| visibility_at(vis - 1));
+                s.request.sort = SORTS.get(sort as usize).copied().unwrap_or_default();
+                s.request.page = 0;
+            }
+            c.load_videos();
+        })
+    });
+    window.on_page_requested(|p| {
+        with_ctx(|c| {
+            c.state.borrow_mut().request.page = p.max(0) as u32;
+            c.load_videos();
+        })
+    });
+    window.on_refresh(|| with_ctx(|c| c.refresh_remote()));
+    window.on_pick_files(|vis, del| {
+        let files = rfd::FileDialog::new()
+            .add_filter("Videos", driveyt_core::service::VIDEO_EXTENSIONS)
+            .pick_files()
+            .unwrap_or_default();
+        with_ctx(|c| c.enqueue(files, vis, del, false));
+    });
+    window.on_pick_folder(|vis, del| {
+        let dirs = rfd::FileDialog::new().pick_folders().unwrap_or_default();
+        with_ctx(|c| c.enqueue(dirs, vis, del, true));
+    });
+    window.on_retry_job(|id| {
+        with_ctx(|c| {
+            let _ = c.report(c.service.retry_job(id as i64));
+        })
+    });
+    window.on_cancel_job(|id| {
+        with_ctx(|c| {
+            let _ = c.report(c.service.cancel_job(id as i64));
+        })
+    });
+    window.on_clear_finished(|| {
+        with_ctx(|c| {
+            let _ = c.report(c.service.clear_finished());
+        })
+    });
+    window.on_unblock(|| {
+        with_ctx(|c| {
+            for s in [UploadState::BlockedAuth, UploadState::BlockedLimit] {
+                c.report(c.service.unblock(s));
+            }
+        })
+    });
+    window.on_save_details(|id, title, desc, vis| {
+        with_ctx(|c| {
+            let svc = c.service.clone();
+            let weak = c.window.clone();
+            let id = id.to_string();
+            let meta = VideoMetadata {
+                title: title.to_string(),
+                description: desc.to_string(),
+                visibility: visibility_at(vis),
+            };
+            c.rt.spawn(async move {
+                let r = svc.edit_metadata(&id, meta).await;
+                let _ = weak.upgrade_in_event_loop(move |w| {
+                    w.set_status_text(match r {
+                        Ok(()) => "Saved".into(),
+                        Err(e) => format!("Save failed: {e}").into(),
+                    });
+                });
+            });
+        })
+    });
+
+    let events = service.subscribe();
+    std::thread::spawn(move || {
+        while let Ok(ev) = events.recv() {
+            if slint::invoke_from_event_loop(move || with_ctx(|c| c.handle(ev))).is_err() {
+                break;
+            }
+        }
+    });
+
+    let svc = service.clone();
+    rt.spawn(async move {
+        loop {
+            let worked = svc.run_queue_tick().await.unwrap_or(0);
+            let delay = if worked > 0 { 100 } else { 1000 };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    });
+
+    window.set_status_text(label.into());
+    ctx.load_folders();
+    ctx.load_queue();
+    ctx.load_videos();
+    ctx.refresh_remote();
+}

@@ -1,7 +1,63 @@
+import { Button, LineEdit, ComboBox, ListView } from "std-widgets.slint";
 import { Panel } from "../components/panel.slint";
+import { VideoItem } from "../types.slint";
 
 export component VideoList inherits Panel {
     title: "Videos";
-    Text { text: "No videos loaded"; color: #888; }
-    Rectangle { }
+    in property <[VideoItem]> videos;
+    in property <string> selected-video;
+    in property <int> page;
+    in property <int> page-count;
+    in property <string> total-text;
+    in property <bool> busy;
+    callback select-video(string);
+    callback query-changed(string, int, int);
+    callback page-requested(int);
+    callback refresh();
+
+    HorizontalLayout {
+        spacing: 4px;
+        search := LineEdit {
+            placeholder-text: "Search";
+            horizontal-stretch: 1;
+            accepted => { root.query-changed(search.text, vis.current-index, sort.current-index); }
+        }
+        vis := ComboBox {
+            model: ["Any", "Private", "Unlisted", "Public"];
+            selected => { root.query-changed(search.text, vis.current-index, sort.current-index); }
+        }
+        sort := ComboBox {
+            model: ["Newest", "Oldest", "Title A-Z", "Title Z-A", "Most viewed"];
+            selected => { root.query-changed(search.text, vis.current-index, sort.current-index); }
+        }
+        Button { text: root.busy ? "Syncing..." : "Sync"; enabled: !root.busy; clicked => { root.refresh(); } }
+    }
+    ListView {
+        vertical-stretch: 1;
+        for v in root.videos: Rectangle {
+            height: 40px;
+            background: root.selected-video == v.id ? #dde8ff : transparent;
+            HorizontalLayout {
+                padding-left: 6px;
+                spacing: 8px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text { text: v.title; overflow: elide; }
+                    Text { text: v.id + "  " + v.status; color: #777; font-size: 11px; }
+                }
+                Text { width: 70px; text: v.visibility; vertical-alignment: center; }
+                Text { width: 60px; text: v.duration; vertical-alignment: center; }
+                Text { width: 70px; text: v.views; vertical-alignment: center; }
+                Text { width: 90px; text: v.published; vertical-alignment: center; }
+            }
+            TouchArea { clicked => { root.select-video(v.id); } }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Button { text: "<"; enabled: root.page > 0; clicked => { root.page-requested(root.page - 1); } }
+        Text { text: "Page " + (root.page + 1) + " / " + max(root.page-count, 1) + "  (" + root.total-text + ")"; vertical-alignment: center; }
+        Button { text: ">"; enabled: root.page + 1 < root.page-count; clicked => { root.page-requested(root.page + 1); } }
+    }
 }

@@ -1,0 +1,29 @@
+import { Button, LineEdit, TextEdit, ComboBox } from "std-widgets.slint";
+import { Panel } from "../components/panel.slint";
+import { VideoDetails } from "../types.slint";
+
+export component DetailsEditor inherits Panel {
+    title: "Details";
+    in property <VideoDetails> details;
+    in property <bool> has-selection;
+    callback save(string, string, string, int);
+    callback remove-from-folder(string);
+
+    if !root.has-selection: Text { text: "Select a video"; color: #888; }
+    if root.has-selection: VerticalLayout {
+        spacing: 6px;
+        Text { text: root.details.id + "  " + root.details.status; color: #555; font-size: 11px; }
+        title-edit := LineEdit { text: root.details.title; }
+        desc-edit := TextEdit { text: root.details.description; height: 120px; }
+        vis := ComboBox { model: ["Private", "Unlisted", "Public"]; current-index: root.details.visibility-index; }
+        HorizontalLayout {
+            spacing: 4px;
+            Button {
+                text: "Save";
+                clicked => { root.save(root.details.id, title-edit.text, desc-edit.text, vis.current-index); }
+            }
+            Button { text: "Remove from folder"; clicked => { root.remove-from-folder(root.details.id); } }
+        }
+    }
+    Rectangle { }
+}
