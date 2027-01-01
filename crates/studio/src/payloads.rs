@@ -1,1 +1,630 @@
+use driveyt_core::driver::{ProcessingInfo, VideoMetadata, VideoPage};
+use driveyt_core::models::{Video, Visibility};
+use driveyt_core::{CoreError, CoreResult};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
+pub const LIST_CREATOR_VIDEOS: &str = "creator/list_creator_videos";
+pub const GET_CREATOR_VIDEOS: &str = "creator/get_creator_videos";
+pub const METADATA_UPDATE: &str = "video_manager/metadata_update";
+pub const CREATE_VIDEO: &str = "upload/createvideo";
+pub const LIST_CREATOR_PLAYLISTS: &str = "creator/list_creator_playlists";
+pub const PLAYLIST_CREATE: &str = "playlist/create";
+pub const EDIT_PLAYLIST: &str = "browse/edit_playlist";
+pub const VIDEO_DELETE: &str = "video/delete";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListOrder {
+    #[default]
+    DateDesc,
+    DateAsc,
+    ViewsDesc,
+    ViewsAsc,
+}
+
+impl ListOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DateDesc => "VIDEO_ORDER_DISPLAY_TIME_DESC",
+            Self::DateAsc => "VIDEO_ORDER_DISPLAY_TIME_ASC",
+            Self::ViewsDesc => "VIDEO_ORDER_VIEW_COUNT_DESC",
+            Self::ViewsAsc => "VIDEO_ORDER_VIEW_COUNT_ASC",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListQuery {
+    pub page_size: u32,
+    pub page_token: Option<String>,
+    pub order: ListOrder,
+    pub visibility: Vec<Visibility>,
+}
+
+pub fn privacy_str(v: Visibility) -> &'static str {
+    match v {
+        Visibility::Private => "VIDEO_PRIVACY_PRIVATE",
+        Visibility::Unlisted => "VIDEO_PRIVACY_UNLISTED",
+        Visibility::Public => "VIDEO_PRIVACY_PUBLIC",
+    }
+}
+
+pub fn parse_privacy(s: &str) -> Visibility {
+    match s {
+        "VIDEO_PRIVACY_PUBLIC" | "PUBLIC" => Visibility::Public,
+        "VIDEO_PRIVACY_UNLISTED" | "UNLISTED" => Visibility::Unlisted,
+        _ => Visibility::Private,
+    }
+}
+
+fn video_mask() -> Value {
+    json!({
+        "videoId": true,
+        "title": true,
+        "description": true,
+        "privacy": true,
+        "channelId": true,
+        "timePublishedSeconds": true,
+        "timeCreatedSeconds": true,
+        "lengthSeconds": true,
+        "videoDurationMs": true,
+        "status": true,
+        "draftStatus": true,
+        "thumbnailDetails": { "all": true },
+        "metrics": { "all": true },
+        "processingProgress": { "all": true },
+        "videoResolutions": { "all": true },
+        "videoPrechecks": { "all": true },
+        "permissions": { "all": true }
+    })
+}
+
+fn not_sponsors(privacy: &str) -> Value {
+    json!({"and": {"operands": [
+        {"privacyIs": {"value": privacy}},
+        {"not": {"operand": {"isSponsorsOnly": {}}}},
+        {"not": {"operand": {"isSuperfansOnly": {}}}}
+    ]}})
+}
+
+pub fn list_videos_filter(channel_id: &str, visibility: &[Visibility]) -> Value {
+    let mut inner = Vec::new();
+    if !visibility.is_empty() {
+        let ops: Vec<Value> = visibility
+            .iter()
+            .map(|v| not_sponsors(privacy_str(*v)))
+            .collect();
+        inner.push(json!({"or": {"operands": ops}}));
+    }
+    inner.push(json!({"and": {"operands": [
+        {"videoOriginIs": {"value": "VIDEO_ORIGIN_UPLOAD"}},
+        {"not": {"operand": {"contentTypeIs": {"value": "CREATOR_CONTENT_TYPE_SHORTS"}}}}
+    ]}}));
+    for t in ["MOVIE", "EPISODE", "EVENT"] {
+        inner.push(json!({"not": {"operand": {"tvfilmTypeIs": {"value": format!("VIDEO_TVFILM_TYPE_{t}")}}}}));
+    }
+    json!({"and": {"operands": [
+        {"channelIdIs": {"value": channel_id}},
+        {"and": {"operands": inner}}
+    ]}})
+}
+
+pub fn list_creator_videos(channel_id: &str, q: &ListQuery) -> Value {
+    let mut body = json!({
+        "filter": list_videos_filter(channel_id, &q.visibility),
+        "order": q.order.as_str(),
+        "pageSize": if q.page_size == 0 { 30 } else { q.page_size },
+        "mask": video_mask(),
+    });
+    if let Some(t) = &q.page_token {
+        body["pageToken"] = json!(t);
+    }
+    body
+}
+
+pub fn get_creator_videos(ids: &[&str]) -> Value {
+    json!({ "videoIds": ids, "mask": video_mask() })
+}
+
+pub fn metadata_update(video_id: &str, meta: &VideoMetadata) -> Value {
+    json!({
+        "externalVideoId": video_id,
+        "title": { "newTitle": meta.title },
+        "description": { "newDescription": meta.description },
+        "privacy": { "newPrivacy": privacy_str(meta.visibility) },
+    })
+}
+
+pub fn create_video(
+    channel_id: &str,
+    scotty_resource_id: &str,
+    frontend_upload_id: &str,
+    title: &str,
+) -> Value {
+    json!({
+        "resourceId": { "scottyResourceId": { "id": scotty_resource_id } },
+        "frontendUploadId": frontend_upload_id,
+        "initialMetadata": {
+            "title": { "newTitle": title },
+            "description": { "newDescription": "", "shouldSegment": true },
+            "privacy": { "newPrivacy": "PRIVATE" },
+            "draftState": { "isDraft": false }
+        },
+        "channelId": channel_id,
+        "presumedShort": false,
+    })
+}
+
+pub fn list_creator_playlists(channel_id: &str, page_token: Option<&str>) -> Value {
+    let mut body = json!({
+        "filter": { "and": { "operands": [ { "channelIdIs": { "value": channel_id } } ] } },
+        "order": "PLAYLIST_ORDER_LAST_UPDATED_DESC",
+        "pageSize": 50,
+        "mask": { "playlistId": true, "title": true, "privacy": true, "videoCount": true },
+    });
+    if let Some(t) = page_token {
+        body["pageToken"] = json!(t);
+    }
+    body
+}
+
+pub fn playlist_create(title: &str, visibility: Visibility, video_ids: &[&str]) -> Value {
+    json!({
+        "title": title,
+        "privacyStatus": visibility.as_str(),
+        "videoIds": video_ids,
+    })
+}
+
+pub fn playlist_add_videos(playlist_id: &str, video_ids: &[&str]) -> Value {
+    let actions: Vec<Value> = video_ids
+        .iter()
+        .map(|id| json!({ "action": "ACTION_ADD_VIDEO", "addedVideoId": id }))
+        .collect();
+    json!({ "playlistId": playlist_id, "actions": actions })
+}
+
+pub fn playlist_remove_videos(playlist_id: &str, video_ids: &[&str]) -> Value {
+    let actions: Vec<Value> = video_ids
+        .iter()
+        .map(|id| json!({ "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": id }))
+        .collect();
+    json!({ "playlistId": playlist_id, "actions": actions })
+}
+
+pub fn video_delete(video_id: &str) -> Value {
+    json!({ "videoId": video_id })
+}
+
+fn lenient_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(match Option::<Value>::deserialize(d)? {
+        Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)),
+        Some(Value::String(s)) => s.parse().ok(),
+        _ => None,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RawThumb {
+    pub url: String,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub width: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RawThumbDetails {
+    pub thumbnails: Vec<RawThumb>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RawMetrics {
+    #[serde(deserialize_with = "lenient_u64")]
+    pub view_count: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RawResolutions {
+    pub status_sd: Option<String>,
+    pub status_hd: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RawVideo {
+    pub video_id: String,
+    pub title: String,
+    pub description: String,
+    pub privacy: String,
+    pub status: Option<String>,
+    pub draft_status: Option<String>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub length_seconds: Option<u64>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub video_duration_ms: Option<u64>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub time_published_seconds: Option<u64>,
+    pub thumbnail_details: RawThumbDetails,
+    pub metrics: RawMetrics,
+    pub video_resolutions: RawResolutions,
+    pub video_prechecks: Value,
+    pub processing_progress: Option<Value>,
+    pub status_details: Value,
+}
+
+impl RawVideo {
+    pub fn into_video(self) -> Video {
+        let thumbnail_url = self
+            .thumbnail_details
+            .thumbnails
+            .iter()
+            .max_by_key(|t| t.width.unwrap_or(0))
+            .map(|t| t.url.clone())
+            .filter(|u| !u.is_empty());
+        Video {
+            visibility: parse_privacy(&self.privacy),
+            duration_secs: self.length_seconds,
+            thumbnail_url,
+            status: self.status.clone(),
+            published_at: self.time_published_seconds.map(|s| s as i64),
+            view_count: self.metrics.view_count,
+            id: self.video_id,
+            title: self.title,
+            description: self.description,
+        }
+    }
+
+    fn checks_status(&self) -> Option<String> {
+        [
+            "videoUploadChecksNotMonetized",
+            "videoUploadChecksMonetized",
+        ]
+        .iter()
+        .find_map(|k| {
+            self.video_prechecks
+                .get(k)?
+                .get("checksSummary")?
+                .get("status")?
+                .as_str()
+                .map(String::from)
+        })
+    }
+
+    fn failure_reason(&self) -> Option<String> {
+        self.status_details
+            .get("failureReason")
+            .or_else(|| self.status_details.get("rejectionReason"))
+            .and_then(Value::as_str)
+            .map(String::from)
+    }
+
+    pub fn processing_info(&self) -> ProcessingInfo {
+        let length_secs = self
+            .video_duration_ms
+            .map(|ms| ms as f64 / 1000.0)
+            .or(self.length_seconds.map(|s| s as f64));
+        ProcessingInfo {
+            status: self.status.clone().unwrap_or_default(),
+            draft_status: self.draft_status.clone(),
+            failure_reason: self.failure_reason(),
+            processing_in_progress: self
+                .processing_progress
+                .as_ref()
+                .is_some_and(|p| !p.is_null()),
+            resolution_sd: self.video_resolutions.status_sd.clone(),
+            resolution_hd: self.video_resolutions.status_hd.clone(),
+            checks_status: self.checks_status(),
+            length_secs,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VideosResponse {
+    pub videos: Vec<RawVideo>,
+    pub next_page_token: Option<String>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub videos_total_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistInfo {
+    pub id: String,
+    pub title: String,
+    pub visibility: Visibility,
+    pub video_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaylistPage {
+    pub playlists: Vec<PlaylistInfo>,
+    pub next_token: Option<String>,
+}
+
+fn parse_json<T: for<'de> Deserialize<'de>>(text: &str) -> CoreResult<T> {
+    serde_json::from_str(text).map_err(|e| CoreError::Driver(format!("bad response: {e}")))
+}
+
+/// Maps an HTTP status + youtubei body to a CoreError when the call failed.
+pub fn check_response(status: u16, body: &str) -> CoreResult<Value> {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let msg = v
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match status {
+        200..=299 => Ok(v),
+        401 | 403 => Err(CoreError::AuthRequired),
+        404 => Err(CoreError::NotFound(msg)),
+        429 => Err(CoreError::UploadLimit(msg)),
+        500..=599 => Err(CoreError::Transient(format!("http {status}: {msg}"))),
+        _ => Err(CoreError::Driver(format!("http {status}: {msg}"))),
+    }
+}
+
+pub fn parse_video_page(body: &str) -> CoreResult<VideoPage> {
+    let r: VideosResponse = parse_json(body)?;
+    Ok(VideoPage {
+        videos: r.videos.into_iter().map(RawVideo::into_video).collect(),
+        next_token: r.next_page_token.filter(|t| !t.is_empty()),
+    })
+}
+
+pub fn parse_raw_videos(body: &str) -> CoreResult<Vec<RawVideo>> {
+    Ok(parse_json::<VideosResponse>(body)?.videos)
+}
+
+pub fn parse_created_video_id(body: &str) -> CoreResult<String> {
+    let v: Value = parse_json(body)?;
+    v.get("videoId")
+        .or_else(|| {
+            v.pointer(
+                "/contents/uploadFeedbackItemRenderer/contents/0/uploadStatus/uploadStatus/videoId",
+            )
+        })
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| CoreError::Driver("createvideo: no videoId".into()))
+}
+
+pub fn parse_scotty_resource_id(body: &str) -> CoreResult<String> {
+    let v: Value = parse_json(body)?;
+    v.get("scottyResourceId")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| CoreError::Driver("upload: no scottyResourceId".into()))
+}
+
+/// Fails when any field in a metadata_update response reports a non-OK resultCode.
+pub fn check_metadata_update(body: &str) -> CoreResult<()> {
+    let v: Value = parse_json(body)?;
+    if let Some(obj) = v.as_object() {
+        for (k, field) in obj {
+            if let Some(code) = field.get("resultCode").and_then(Value::as_str)
+                && code != "UPDATE_SUCCESS"
+                && code != "OK"
+            {
+                return Err(CoreError::Invalid(format!("{k}: {code}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_playlist_page(body: &str) -> CoreResult<PlaylistPage> {
+    let v: Value = parse_json(body)?;
+    let playlists = v
+        .get("playlists")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    Some(PlaylistInfo {
+                        id: p.get("playlistId")?.as_str()?.to_string(),
+                        title: p
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        visibility: parse_privacy(
+                            p.get("privacy").and_then(Value::as_str).unwrap_or(""),
+                        ),
+                        video_count: p.get("videoCount").and_then(|c| {
+                            c.as_u64()
+                                .or_else(|| c.as_str().and_then(|s| s.parse().ok()))
+                        }),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let next_token = v
+        .get("nextPageToken")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(String::from);
+    Ok(PlaylistPage {
+        playlists,
+        next_token,
+    })
+}
+
+pub fn parse_playlist_id(body: &str) -> CoreResult<String> {
+    let v: Value = parse_json(body)?;
+    v.get("playlistId")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| CoreError::Driver("playlist/create: no playlistId".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIST: &str = include_str!("../tests/fixtures/list_creator_videos.json");
+    const GET: &str = include_str!("../tests/fixtures/get_creator_videos_processing.json");
+    const PLAYLISTS: &str = include_str!("../tests/fixtures/list_creator_playlists.json");
+
+    #[test]
+    fn list_body_has_filter_order_and_token() {
+        let q = ListQuery {
+            page_size: 10,
+            page_token: Some("tok".into()),
+            order: ListOrder::ViewsAsc,
+            visibility: vec![Visibility::Public],
+        };
+        let b = list_creator_videos("UC1", &q);
+        assert_eq!(b["order"], "VIDEO_ORDER_VIEW_COUNT_ASC");
+        assert_eq!(b["pageSize"], 10);
+        assert_eq!(b["pageToken"], "tok");
+        assert_eq!(
+            b["filter"]["and"]["operands"][0]["channelIdIs"]["value"],
+            "UC1"
+        );
+        let s = b["filter"].to_string();
+        assert!(s.contains("VIDEO_PRIVACY_PUBLIC"));
+        assert!(s.contains("VIDEO_TVFILM_TYPE_EVENT"));
+    }
+
+    #[test]
+    fn list_body_defaults() {
+        let b = list_creator_videos("UC1", &ListQuery::default());
+        assert_eq!(b["pageSize"], 30);
+        assert!(b.get("pageToken").is_none());
+        assert!(!b["filter"].to_string().contains("privacyIs"));
+    }
+
+    #[test]
+    fn parses_video_page() {
+        let page = parse_video_page(LIST).unwrap();
+        assert_eq!(page.next_token.as_deref(), Some("NEXT"));
+        assert_eq!(page.videos.len(), 2);
+        let v = &page.videos[0];
+        assert_eq!(v.id, "abc123");
+        assert_eq!(v.visibility, Visibility::Public);
+        assert_eq!(v.duration_secs, Some(61));
+        assert_eq!(v.view_count, Some(42));
+        assert_eq!(
+            v.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/big.jpg")
+        );
+        assert_eq!(page.videos[1].visibility, Visibility::Unlisted);
+        assert_eq!(page.videos[1].view_count, None);
+    }
+
+    #[test]
+    fn processed_video_passes_verification() {
+        let raw = parse_raw_videos(LIST).unwrap();
+        let info = raw[0].processing_info();
+        assert_eq!(info.status, "VIDEO_STATUS_PROCESSED");
+        assert_eq!(
+            info.checks_status.as_deref(),
+            Some("UPLOAD_CHECKS_DATA_SUMMARY_STATUS_COMPLETED")
+        );
+        assert!(!info.processing_in_progress);
+        assert_eq!(info.length_secs, Some(61.5));
+    }
+
+    #[test]
+    fn in_flight_video_is_processing() {
+        let raw = parse_raw_videos(GET).unwrap();
+        let info = raw[0].processing_info();
+        assert_eq!(info.status, "VIDEO_STATUS_UPLOADED");
+        assert!(info.processing_in_progress);
+        assert_eq!(
+            info.checks_status.as_deref(),
+            Some("UPLOAD_CHECKS_DATA_SUMMARY_STATUS_IN_PROGRESS")
+        );
+        assert_eq!(info.draft_status.as_deref(), Some("DRAFT_STATUS_DRAFT"));
+    }
+
+    #[test]
+    fn metadata_update_body() {
+        let meta = VideoMetadata {
+            title: "T".into(),
+            description: "D".into(),
+            visibility: Visibility::Unlisted,
+        };
+        let b = metadata_update("v1", &meta);
+        assert_eq!(b["externalVideoId"], "v1");
+        assert_eq!(b["title"]["newTitle"], "T");
+        assert_eq!(b["description"]["newDescription"], "D");
+        assert_eq!(b["privacy"]["newPrivacy"], "VIDEO_PRIVACY_UNLISTED");
+    }
+
+    #[test]
+    fn metadata_update_result_codes() {
+        assert!(check_metadata_update(r#"{"title":{"resultCode":"UPDATE_SUCCESS"}}"#).is_ok());
+        let err =
+            check_metadata_update(r#"{"privacy":{"resultCode":"UPDATE_FAILED"}}"#).unwrap_err();
+        assert!(matches!(err, CoreError::Invalid(_)));
+    }
+
+    #[test]
+    fn create_video_roundtrip() {
+        let b = create_video("UC1", "scotty", "fe-1", "Title");
+        assert_eq!(b["resourceId"]["scottyResourceId"]["id"], "scotty");
+        assert_eq!(b["frontendUploadId"], "fe-1");
+        assert_eq!(b["initialMetadata"]["title"]["newTitle"], "Title");
+        assert_eq!(b["channelId"], "UC1");
+        assert_eq!(
+            parse_created_video_id(r#"{"videoId":"new1"}"#).unwrap(),
+            "new1"
+        );
+        assert!(parse_created_video_id("{}").is_err());
+        assert_eq!(
+            parse_scotty_resource_id(r#"{"scottyResourceId":"s1"}"#).unwrap(),
+            "s1"
+        );
+    }
+
+    #[test]
+    fn get_and_delete_bodies() {
+        let b = get_creator_videos(&["a", "b"]);
+        assert_eq!(b["videoIds"], json!(["a", "b"]));
+        assert!(b["mask"]["videoPrechecks"]["all"].as_bool().unwrap());
+        assert_eq!(video_delete("a"), json!({"videoId": "a"}));
+    }
+
+    #[test]
+    fn playlist_bodies_and_parsing() {
+        let c = playlist_create("F", Visibility::Private, &["a"]);
+        assert_eq!(c["privacyStatus"], "PRIVATE");
+        let add = playlist_add_videos("PL1", &["a", "b"]);
+        assert_eq!(add["actions"][1]["addedVideoId"], "b");
+        let rm = playlist_remove_videos("PL1", &["a"]);
+        assert_eq!(
+            rm["actions"][0]["action"],
+            "ACTION_REMOVE_VIDEO_BY_VIDEO_ID"
+        );
+        let page = parse_playlist_page(PLAYLISTS).unwrap();
+        assert_eq!(page.playlists.len(), 2);
+        assert_eq!(page.playlists[0].video_count, Some(3));
+        assert_eq!(page.playlists[1].video_count, Some(7));
+        assert_eq!(page.playlists[1].visibility, Visibility::Unlisted);
+        assert!(page.next_token.is_none());
+        assert_eq!(parse_playlist_id(r#"{"playlistId":"PL9"}"#).unwrap(), "PL9");
+    }
+
+    #[test]
+    fn response_status_mapping() {
+        assert!(check_response(200, "{}").is_ok());
+        assert!(matches!(
+            check_response(401, ""),
+            Err(CoreError::AuthRequired)
+        ));
+        assert!(matches!(
+            check_response(503, ""),
+            Err(CoreError::Transient(_))
+        ));
+        assert!(matches!(
+            check_response(400, r#"{"error":{"message":"bad"}}"#),
+            Err(CoreError::Driver(m)) if m.contains("bad")
+        ));
+    }
+}

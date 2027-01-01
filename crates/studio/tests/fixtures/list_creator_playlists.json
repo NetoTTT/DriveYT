@@ -1,0 +1,8 @@
+{
+  "playlists": [
+    {"playlistId": "PL1", "title": "Folder A", "privacy": "VIDEO_PRIVACY_PRIVATE", "videoCount": 3},
+    {"playlistId": "PL2", "title": "Folder B", "privacy": "VIDEO_PRIVACY_UNLISTED", "videoCount": "7"},
+    {"title": "no id, skipped"}
+  ],
+  "nextPageToken": ""
+}

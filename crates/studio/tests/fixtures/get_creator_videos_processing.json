@@ -1,0 +1,17 @@
+{
+  "videos": [
+    {
+      "videoId": "new1",
+      "title": "Uploading",
+      "privacy": "VIDEO_PRIVACY_PRIVATE",
+      "status": "VIDEO_STATUS_UPLOADED",
+      "draftStatus": "DRAFT_STATUS_DRAFT",
+      "lengthSeconds": "0",
+      "processingProgress": {"processingStatus": "PROGRESS_STATUS_IN_PROGRESS", "partsProcessed": "1", "partsTotal": "10"},
+      "videoResolutions": {"statusSd": "RESOLUTION_STATUS_UNKNOWN"},
+      "videoPrechecks": {
+        "videoUploadChecksMonetized": {"checksSummary": {"status": "UPLOAD_CHECKS_DATA_SUMMARY_STATUS_IN_PROGRESS"}}
+      }
+    }
+  ]
+}

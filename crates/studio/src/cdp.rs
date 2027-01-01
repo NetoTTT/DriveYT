@@ -1,0 +1,429 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use base64::Engine;
+use chromiumoxide::{Browser, Page};
+use driveyt_core::driver::{
+    ProcessingInfo, StudioDriver, UploadProgress, UploadRequest, VideoMetadata, VideoPage,
+};
+use driveyt_core::models::{Video, VideoId, Visibility};
+use driveyt_core::{CoreError, CoreResult};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Mutex;
+
+use crate::payloads::{self, ListQuery, PlaylistPage};
+
+pub const DEFAULT_DEBUG_URL: &str = "http://127.0.0.1:9222";
+pub const STUDIO_URL: &str = "https://studio.youtube.com/";
+pub const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+
+struct Connection {
+    _browser: Browser,
+    page: Page,
+    channel_id: String,
+}
+
+/// StudioDriver over CDP, talking to an already-running Chrome with remote debugging
+/// enabled and a signed-in studio.youtube.com tab. All youtubei calls run inside the page.
+pub struct CdpStudioDriver {
+    debug_url: String,
+    conn: Mutex<Option<Connection>>,
+    counter: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadSession {
+    pub url: String,
+    pub frontend_upload_id: String,
+    pub title: String,
+}
+
+impl UploadSession {
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn decode(s: &str) -> CoreResult<Self> {
+        serde_json::from_str(s).map_err(|_| CoreError::NotFound(format!("bad session: {s}")))
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CallResult {
+    status: u16,
+    body: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct UploadResult {
+    status: u16,
+    url: Option<String>,
+    upload_status: Option<String>,
+    size_received: Option<String>,
+    body: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SessionInfo {
+    logged_in: bool,
+    channel_id: Option<String>,
+}
+
+fn driver_err(e: impl std::fmt::Display) -> CoreError {
+    CoreError::Driver(e.to_string())
+}
+
+fn upload_status_err(r: &UploadResult) -> Option<CoreError> {
+    match r.status {
+        200..=299 => None,
+        401 | 403 => Some(CoreError::AuthRequired),
+        404 | 410 => Some(CoreError::NotFound("upload session".into())),
+        429 => Some(CoreError::UploadLimit("upload rejected".into())),
+        500..=599 => Some(CoreError::Transient(format!("upload http {}", r.status))),
+        s => Some(CoreError::Driver(format!("upload http {s}"))),
+    }
+}
+
+impl CdpStudioDriver {
+    pub fn new(debug_url: impl Into<String>) -> Self {
+        Self {
+            debug_url: debug_url.into(),
+            conn: Mutex::new(None),
+            counter: AtomicU64::new(0),
+        }
+    }
+
+    async fn connect(&self) -> CoreResult<Connection> {
+        let (browser, mut handler) = Browser::connect(&self.debug_url)
+            .await
+            .map_err(driver_err)?;
+        tokio::spawn(async move { while handler.next().await.is_some() {} });
+        let mut page = None;
+        for p in browser.pages().await.map_err(driver_err)? {
+            if let Ok(Some(url)) = p.url().await
+                && url.starts_with(STUDIO_URL)
+            {
+                page = Some(p);
+                break;
+            }
+        }
+        let page = match page {
+            Some(p) => p,
+            None => browser.new_page(STUDIO_URL).await.map_err(driver_err)?,
+        };
+        page.evaluate(crate::BRIDGE_JS).await.map_err(driver_err)?;
+        let info: SessionInfo = page
+            .evaluate("window.__driveyt.session()")
+            .await
+            .map_err(driver_err)?
+            .into_value()
+            .map_err(driver_err)?;
+        if !info.logged_in {
+            return Err(CoreError::AuthRequired);
+        }
+        let channel_id = info.channel_id.ok_or(CoreError::AuthRequired)?;
+        Ok(Connection {
+            _browser: browser,
+            page,
+            channel_id,
+        })
+    }
+
+    async fn eval<T: for<'de> Deserialize<'de>>(&self, expr: String) -> CoreResult<(T, String)> {
+        let mut guard = self.conn.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.connect().await?);
+        }
+        let conn = guard.as_ref().unwrap();
+        let channel = conn.channel_id.clone();
+        let full = format!(
+            "(async () => {{ {} return await {expr}; }})()",
+            crate::BRIDGE_JS
+        );
+        match conn.page.evaluate(full).await {
+            Ok(r) => Ok((r.into_value().map_err(driver_err)?, channel)),
+            Err(e) => {
+                *guard = None;
+                Err(CoreError::Transient(e.to_string()))
+            }
+        }
+    }
+
+    async fn channel_id(&self) -> CoreResult<String> {
+        Ok(self.eval::<Value>("null".into()).await?.1)
+    }
+
+    async fn call(&self, path: &str, body: &Value) -> CoreResult<String> {
+        let expr = format!("window.__driveyt.call({}, {})", json!(path), body);
+        let (r, _): (CallResult, _) = self.eval(expr).await?;
+        payloads::check_response(r.status, &r.body)?;
+        Ok(r.body)
+    }
+
+    pub async fn list_videos_query(&self, q: &ListQuery) -> CoreResult<VideoPage> {
+        let channel = self.channel_id().await?;
+        let body = self
+            .call(
+                payloads::LIST_CREATOR_VIDEOS,
+                &payloads::list_creator_videos(&channel, q),
+            )
+            .await?;
+        payloads::parse_video_page(&body)
+    }
+
+    async fn raw_video(&self, id: &str) -> CoreResult<payloads::RawVideo> {
+        let body = self
+            .call(
+                payloads::GET_CREATOR_VIDEOS,
+                &payloads::get_creator_videos(&[id]),
+            )
+            .await?;
+        payloads::parse_raw_videos(&body)?
+            .into_iter()
+            .find(|v| v.video_id == id)
+            .ok_or_else(|| CoreError::NotFound(id.into()))
+    }
+
+    pub async fn delete_video(&self, id: &VideoId) -> CoreResult<()> {
+        self.call(payloads::VIDEO_DELETE, &payloads::video_delete(id))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_playlists(&self, page_token: Option<&str>) -> CoreResult<PlaylistPage> {
+        let channel = self.channel_id().await?;
+        let body = self
+            .call(
+                payloads::LIST_CREATOR_PLAYLISTS,
+                &payloads::list_creator_playlists(&channel, page_token),
+            )
+            .await?;
+        payloads::parse_playlist_page(&body)
+    }
+
+    pub async fn create_playlist(
+        &self,
+        title: &str,
+        visibility: Visibility,
+        video_ids: &[&str],
+    ) -> CoreResult<String> {
+        let body = self
+            .call(
+                payloads::PLAYLIST_CREATE,
+                &payloads::playlist_create(title, visibility, video_ids),
+            )
+            .await?;
+        payloads::parse_playlist_id(&body)
+    }
+
+    pub async fn add_to_playlist(&self, playlist_id: &str, video_ids: &[&str]) -> CoreResult<()> {
+        self.call(
+            payloads::EDIT_PLAYLIST,
+            &payloads::playlist_add_videos(playlist_id, video_ids),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_from_playlist(
+        &self,
+        playlist_id: &str,
+        video_ids: &[&str],
+    ) -> CoreResult<()> {
+        self.call(
+            payloads::EDIT_PLAYLIST,
+            &payloads::playlist_remove_videos(playlist_id, video_ids),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn finalize(&self, session: &UploadSession, r: &UploadResult) -> CoreResult<VideoId> {
+        let scotty = payloads::parse_scotty_resource_id(&r.body)?;
+        let channel = self.channel_id().await?;
+        let body = self
+            .call(
+                payloads::CREATE_VIDEO,
+                &payloads::create_video(
+                    &channel,
+                    &scotty,
+                    &session.frontend_upload_id,
+                    &session.title,
+                ),
+            )
+            .await?;
+        payloads::parse_created_video_id(&body)
+    }
+
+    fn frontend_id(&self) -> String {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        format!("innertube_studio:driveyt-{t:x}-{n}:0")
+    }
+}
+
+async fn read_chunk(path: &str, offset: u64, len: u64) -> CoreResult<Vec<u8>> {
+    let mut f = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    f.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    let mut buf = vec![0u8; len as usize];
+    f.read_exact(&mut buf)
+        .await
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    Ok(buf)
+}
+
+#[async_trait]
+impl StudioDriver for CdpStudioDriver {
+    async fn list_videos(&self, page_token: Option<String>) -> CoreResult<VideoPage> {
+        self.list_videos_query(&ListQuery {
+            page_token,
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn get_video(&self, id: &VideoId) -> CoreResult<Video> {
+        Ok(self.raw_video(id).await?.into_video())
+    }
+
+    async fn start_upload(&self, req: &UploadRequest) -> CoreResult<String> {
+        let fid = self.frontend_id();
+        let expr = format!(
+            "window.__driveyt.uploadStart({}, {})",
+            json!(fid),
+            req.file_size
+        );
+        let (r, _): (UploadResult, _) = self.eval(expr).await?;
+        if let Some(e) = upload_status_err(&r) {
+            return Err(e);
+        }
+        let url = r
+            .url
+            .ok_or_else(|| CoreError::Driver("upload: no session url".into()))?;
+        Ok(UploadSession {
+            url,
+            frontend_upload_id: fid,
+            title: req.title.clone(),
+        }
+        .encode())
+    }
+
+    async fn query_upload(&self, session: &str) -> CoreResult<UploadProgress> {
+        let s = UploadSession::decode(session)?;
+        let expr = format!("window.__driveyt.uploadQuery({})", json!(s.url));
+        let (r, _): (UploadResult, _) = self.eval(expr).await?;
+        if let Some(e) = upload_status_err(&r) {
+            return Err(e);
+        }
+        let offset = r
+            .size_received
+            .as_deref()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let video_id = if r.upload_status.as_deref() == Some("final") {
+            Some(self.finalize(&s, &r).await?)
+        } else {
+            None
+        };
+        Ok(UploadProgress { offset, video_id })
+    }
+
+    async fn upload_chunk(
+        &self,
+        session: &str,
+        path: &str,
+        offset: u64,
+        total: u64,
+    ) -> CoreResult<UploadProgress> {
+        let s = UploadSession::decode(session)?;
+        let len = CHUNK_SIZE.min(total.saturating_sub(offset));
+        let finalize = offset + len >= total;
+        let data = read_chunk(path, offset, len).await?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+        let expr = format!(
+            "window.__driveyt.uploadChunk({}, {offset}, {}, {finalize})",
+            json!(s.url),
+            json!(b64)
+        );
+        let (r, _): (UploadResult, _) = self.eval(expr).await?;
+        if let Some(e) = upload_status_err(&r) {
+            return Err(e);
+        }
+        let new_offset = offset + len;
+        let video_id = if finalize {
+            Some(self.finalize(&s, &r).await?)
+        } else {
+            None
+        };
+        Ok(UploadProgress {
+            offset: new_offset,
+            video_id,
+        })
+    }
+
+    async fn set_metadata(&self, id: &VideoId, meta: &VideoMetadata) -> CoreResult<()> {
+        let body = self
+            .call(
+                payloads::METADATA_UPDATE,
+                &payloads::metadata_update(id, meta),
+            )
+            .await?;
+        payloads::check_metadata_update(&body)
+    }
+
+    async fn processing_status(&self, id: &VideoId) -> CoreResult<ProcessingInfo> {
+        Ok(self.raw_video(id).await?.processing_info())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_roundtrip() {
+        let s = UploadSession {
+            url: "https://upload.youtube.com/x?id=1".into(),
+            frontend_upload_id: "f".into(),
+            title: "t".into(),
+        };
+        assert_eq!(UploadSession::decode(&s.encode()).unwrap(), s);
+        assert!(matches!(
+            UploadSession::decode("nope"),
+            Err(CoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn frontend_ids_are_unique() {
+        let d = CdpStudioDriver::new(DEFAULT_DEBUG_URL);
+        assert_ne!(d.frontend_id(), d.frontend_id());
+    }
+
+    #[test]
+    fn bridge_defines_api() {
+        for f in [
+            "call",
+            "session",
+            "uploadStart",
+            "uploadQuery",
+            "uploadChunk",
+            "__driveyt",
+        ] {
+            assert!(crate::BRIDGE_JS.contains(f));
+        }
+    }
+}

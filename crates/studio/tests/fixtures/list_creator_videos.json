@@ -1,0 +1,37 @@
+{
+  "responseContext": {},
+  "videos": [
+    {
+      "videoId": "abc123",
+      "title": "First",
+      "description": "desc",
+      "privacy": "VIDEO_PRIVACY_PUBLIC",
+      "status": "VIDEO_STATUS_PROCESSED",
+      "draftStatus": "DRAFT_STATUS_NONE",
+      "lengthSeconds": "61",
+      "videoDurationMs": "61500",
+      "timePublishedSeconds": "1700000000",
+      "thumbnailDetails": {"thumbnails": [
+        {"url": "https://i.ytimg.com/small.jpg", "width": 120},
+        {"url": "https://i.ytimg.com/big.jpg", "width": 480}
+      ]},
+      "metrics": {"viewCount": "42"},
+      "videoResolutions": {"statusSd": "RESOLUTION_STATUS_DONE", "statusHd": "RESOLUTION_STATUS_DONE"},
+      "videoPrechecks": {
+        "copyrightPrechecksDone": true,
+        "videoUploadChecksNotMonetized": {"checksSummary": {"status": "UPLOAD_CHECKS_DATA_SUMMARY_STATUS_COMPLETED"}}
+      },
+      "statusDetails": {},
+      "unknownField": {"x": 1}
+    },
+    {
+      "videoId": "def456",
+      "title": "Second",
+      "privacy": "VIDEO_PRIVACY_UNLISTED",
+      "status": "VIDEO_STATUS_PROCESSED",
+      "lengthSeconds": 10
+    }
+  ],
+  "nextPageToken": "NEXT",
+  "videosTotalSize": "2"
+}
