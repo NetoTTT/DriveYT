@@ -14,7 +14,7 @@ export component Button inherits Rectangle {
     horizontal-stretch: 0;
     opacity: root.enabled ? 1 : 0.45;
     background: root.danger ? Theme.ink : root.primary ? Theme.red : ta.has-hover && root.enabled ? Theme.paper-2 : Theme.card;
-    border-width: Theme.border;
+    border-width: Theme.button-border;
     border-color: Theme.ink;
     drop-shadow-color: Theme.ink;
     drop-shadow-blur: 0;
@@ -43,7 +43,7 @@ export component FolderTab inherits Rectangle {
     horizontal-stretch: 0;
     background: root.tone;
     border-width: Theme.border;
-    border-color: Theme.ink;
+    border-color: Theme.line;
     t := Text {
         text: root.text;
         font-family: Theme.font-display;
@@ -74,8 +74,8 @@ export component Card inherits Rectangle {
         height: root.height - root.tab-h + Theme.border - Theme.shadow;
         background: Theme.card;
         border-width: Theme.border;
-        border-color: Theme.ink;
-        drop-shadow-color: Theme.ink;
+        border-color: Theme.line;
+        drop-shadow-color: Theme.rule;
         drop-shadow-blur: 0;
         drop-shadow-offset-x: Theme.shadow;
         drop-shadow-offset-y: Theme.shadow;
@@ -96,8 +96,7 @@ export component Chip inherits Rectangle {
     preferred-width: t.preferred-width + 12px;
     horizontal-stretch: 0;
     background: root.tone;
-    border-width: Theme.border;
-    border-color: Theme.ink;
+    border-radius: Theme.radius;
     t := Text {
         text: root.text;
         font-family: Theme.font-mono;
@@ -116,10 +115,10 @@ export component MonoLabel inherits Text {
 
 export component ProgressBar inherits Rectangle {
     in property <float> progress;
-    height: 10px;
-    background: Theme.paper-2;
+    height: 8px;
+    background: Theme.track;
     border-width: Theme.border;
-    border-color: Theme.ink;
+    border-color: Theme.line;
     Rectangle {
         x: Theme.border;
         y: Theme.border;
@@ -137,12 +136,13 @@ export component TextField inherits Rectangle {
     height: Theme.control-h;
     min-width: 60px;
     horizontal-stretch: 1;
-    background: Theme.card;
-    border-width: Theme.border;
-    border-color: input.has-focus ? Theme.blue : Theme.ink;
+    background: Theme.field;
+    border-radius: Theme.radius;
+    border-width: input.has-focus ? Theme.focus-border : Theme.field-border;
+    border-color: input.has-focus ? Theme.focus : Theme.field-line;
     clip: true;
     if input.text == "": Text {
-        x: 8px;
+        x: 10px;
         text: root.placeholder-text;
         color: Theme.ink-2;
         font-size: Theme.font;
@@ -150,8 +150,8 @@ export component TextField inherits Rectangle {
         height: parent.height;
     }
     input := TextInput {
-        x: 8px;
-        width: parent.width - 16px;
+        x: 10px;
+        width: parent.width - 20px;
         height: parent.height;
         vertical-alignment: center;
         single-line: true;
@@ -165,15 +165,24 @@ export component TextField inherits Rectangle {
 
 export component TextArea inherits Rectangle {
     in-out property <string> text <=> input.text;
-    background: Theme.card;
-    border-width: Theme.border;
-    border-color: input.has-focus ? Theme.blue : Theme.ink;
+    in property <string> placeholder-text;
+    background: Theme.field;
+    border-radius: Theme.radius;
+    border-width: input.has-focus ? Theme.focus-border : Theme.field-border;
+    border-color: input.has-focus ? Theme.focus : Theme.field-line;
     clip: true;
+    if input.text == "": Text {
+        x: 10px;
+        y: 8px;
+        text: root.placeholder-text;
+        color: Theme.ink-2;
+        font-size: Theme.font;
+    }
     input := TextInput {
-        x: 8px;
-        y: 6px;
-        width: parent.width - 16px;
-        height: parent.height - 12px;
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        height: parent.height - 16px;
         single-line: false;
         wrap: word-wrap;
         font-size: Theme.font;
@@ -194,12 +203,13 @@ export component Check inherits Rectangle {
         VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 16px;
-                height: 16px;
-                background: root.checked ? Theme.ink : Theme.card;
-                border-width: Theme.border;
-                border-color: Theme.ink;
-                if root.checked: Rectangle { width: 6px; height: 6px; background: Theme.yellow; }
+                width: 14px;
+                height: 14px;
+                border-radius: 2px;
+                background: root.checked ? Theme.ink : Theme.field;
+                border-width: 1.5px;
+                border-color: root.checked ? Theme.ink : Theme.ink-2;
+                if root.checked: Path { width: 10px; height: 10px; viewbox-width: 10; viewbox-height: 10; commands: "M1.5 5.2 L4 7.7 L8.5 2.3"; stroke: Theme.card; stroke-width: 1.8px; }
             }
         }
         if root.text != "": Text {
@@ -225,21 +235,19 @@ export component SegmentedPicker inherits Rectangle {
     in property <[string]> model;
     in-out property <int> current-index: 0;
     callback selected(int);
-    height: Theme.control-h + 4px;
+    height: Theme.control-h;
     horizontal-stretch: 0;
-    background: Theme.card;
+    background: Theme.track;
+    border-radius: Theme.pill;
     border-width: Theme.border;
-    border-color: Theme.ink;
-    drop-shadow-color: Theme.ink;
-    drop-shadow-blur: 0;
-    drop-shadow-offset-x: Theme.shadow-sm;
-    drop-shadow-offset-y: Theme.shadow-sm;
+    border-color: Theme.rule;
     HorizontalLayout {
-        padding: 3px;
+        padding: 2px;
         spacing: 2px;
         for item[i] in root.model: Rectangle {
-            preferred-width: lbl.preferred-width + 16px;
-            background: i == root.current-index ? Theme.ink : seg.has-hover ? Theme.paper-2 : transparent;
+            preferred-width: lbl.preferred-width + 20px;
+            border-radius: Theme.pill - 2px;
+            background: i == root.current-index ? Theme.segment-on : seg.has-hover ? Theme.card : transparent;
             lbl := Text {
                 text: item;
                 font-size: Theme.font-sm;
@@ -266,11 +274,12 @@ export component Select inherits Rectangle {
     preferred-width: 130px;
     min-width: 70px;
     opacity: root.enabled ? 1 : 0.45;
-    background: ta.has-hover && root.enabled ? Theme.paper-2 : Theme.card;
-    border-width: Theme.border;
-    border-color: Theme.ink;
+    background: Theme.field;
+    border-radius: Theme.radius;
+    border-width: Theme.field-border;
+    border-color: ta.has-hover && root.enabled ? Theme.ink-2 : Theme.field-line;
     HorizontalLayout {
-        padding-left: 8px;
+        padding-left: 10px;
         padding-right: 8px;
         spacing: Theme.gap-xs;
         Text {
@@ -281,7 +290,10 @@ export component Select inherits Rectangle {
             vertical-alignment: center;
             horizontal-stretch: 1;
         }
-        Text { text: "v"; font-family: Theme.font-mono; font-weight: 700; color: Theme.ink; vertical-alignment: center; }
+        VerticalLayout {
+            alignment: center;
+            Path { width: 9px; height: 6px; viewbox-width: 9; viewbox-height: 6; commands: "M1 1 L4.5 4.5 L8 1"; stroke: Theme.ink-2; stroke-width: 1.5px; }
+        }
     }
     ta := TouchArea {
         enabled: root.enabled && root.model.length > 0;
@@ -296,7 +308,7 @@ export component Select inherits Rectangle {
         Rectangle {
             background: Theme.card;
             border-width: Theme.border;
-            border-color: Theme.ink;
+            border-color: Theme.field-line;
             ListView {
                 x: Theme.border;
                 y: Theme.border;
@@ -321,10 +333,9 @@ export component Select inherits Rectangle {
 export component Notice inherits Rectangle {
     in property <color> tone: Theme.paper-2;
     background: root.tone;
-    border-width: Theme.border;
-    border-color: Theme.ink;
+    border-radius: Theme.radius;
     HorizontalLayout {
-        padding: Theme.gap-sm;
+        padding: Theme.gap;
         spacing: Theme.gap-sm;
         @children
     }
@@ -339,9 +350,10 @@ export component IconButton inherits Rectangle {
     callback clicked();
     width: root.small ? 20px : 24px;
     height: self.width;
-    background: root.danger ? Theme.red : ta.has-hover ? Theme.paper-2 : Theme.card;
-    border-width: root.small ? 1px : Theme.border;
-    border-color: Theme.ink;
+    background: root.danger ? Theme.red : ta.has-hover ? Theme.paper-2 : transparent;
+    border-radius: Theme.radius;
+    border-width: ta.has-hover ? Theme.border : 0;
+    border-color: Theme.line;
     property <color> fg: root.danger ? Theme.on-accent : Theme.ink;
     property <length> g: root.small ? 8px : 10px;
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
@@ -387,7 +399,7 @@ export component NavTab inherits Rectangle {
     horizontal-stretch: 0;
     background: root.active ? Theme.paper : ta.has-hover ? Theme.paper-2 : Theme.manila;
     border-width: Theme.border;
-    border-color: Theme.ink;
+    border-color: Theme.line;
     t := Text {
         text: root.text;
         font-family: Theme.font-display;

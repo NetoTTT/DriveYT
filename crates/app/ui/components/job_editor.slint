@@ -9,13 +9,13 @@ export component JobEditor inherits Rectangle {
     callback close();
     background: Theme.paper-2;
     border-width: Theme.border;
-    border-color: Theme.ink;
+    border-color: Theme.line;
 
     VerticalLayout {
         padding: Theme.gap-sm;
         spacing: Theme.gap-sm;
         title := TextField { text: root.job.title; placeholder-text: "Title"; }
-        desc := TextArea { text: root.job.description; height: 64px; }
+        desc := TextArea { text: root.job.description; placeholder-text: "Description"; height: 64px; }
         HorizontalLayout {
             spacing: Theme.gap-sm;
             vis := SegmentedPicker { model: ["Private", "Unlisted", "Public"]; current-index: root.job.visibility-index; }

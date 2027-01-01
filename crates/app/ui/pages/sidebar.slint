@@ -14,7 +14,7 @@ component FolderRow inherits Rectangle {
     height: Theme.row-h;
     background: root.drop-hover ? Theme.drop-target : root.selected ? Theme.selected : transparent;
     border-width: root.selected || root.drop-hover ? Theme.border : 0;
-    border-color: Theme.ink;
+    border-color: Theme.line;
     HorizontalLayout {
         padding-left: 6px + root.depth * 14px;
         padding-right: 6px;
@@ -25,7 +25,7 @@ component FolderRow inherits Rectangle {
                 width: 16px;
                 height: 12px;
                 Rectangle { x: 0; y: 0; width: 7px; height: 4px; background: Theme.ink; }
-                Rectangle { x: 0; y: 2px; width: 16px; height: 10px; background: root.glyph; border-width: 1.5px; border-color: Theme.ink; }
+                Rectangle { x: 0; y: 2px; width: 16px; height: 10px; background: root.glyph; border-width: 1px; border-color: Theme.ink-2; }
             }
         }
         Text {

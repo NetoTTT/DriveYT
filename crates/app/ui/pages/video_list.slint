@@ -157,11 +157,10 @@ export component VideoList inherits Card {
         Rectangle {
             background: Theme.card;
             border-width: Theme.border;
-            border-color: Theme.ink;
-            drop-shadow-color: Theme.ink;
-            drop-shadow-blur: 0;
-            drop-shadow-offset-x: Theme.shadow-sm;
-            drop-shadow-offset-y: Theme.shadow-sm;
+            border-color: Theme.line;
+            drop-shadow-color: #00000030;
+            drop-shadow-blur: 8px;
+            drop-shadow-offset-y: 2px;
             VerticalLayout {
                 padding: Theme.border + 2px;
                 MenuItem { text: "Edit"; clicked => { menu.close(); root.edit-video(root.menu-id); } }

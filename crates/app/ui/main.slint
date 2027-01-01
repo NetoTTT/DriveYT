@@ -128,7 +128,7 @@ export component MainWindow inherits Window {
                 }
                 double-clicked => { root.win-btn("max"); }
             }
-            Rectangle { y: parent.height - Theme.border; height: Theme.border; background: Theme.ink; }
+            Rectangle { y: parent.height - Theme.border; height: Theme.border; background: Theme.line; }
             HorizontalLayout {
                 padding-left: 14px;
                 padding-right: 0;
@@ -162,7 +162,7 @@ export component MainWindow inherits Window {
                         width: 10px;
                         height: 10px;
                         border-width: Theme.border;
-                        border-color: Theme.ink;
+                        border-color: Theme.line;
                         background: root.connection.state == 1 ? Theme.green : root.connection.state == 2 ? Theme.yellow : root.connection.state == 3 ? Theme.red : Theme.paper;
                     }
                 }
