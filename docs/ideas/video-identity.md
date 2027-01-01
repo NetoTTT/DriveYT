@@ -1,4 +1,4 @@
-# Video identity marker (decided, not implemented yet)
+# Video identity marker (implemented; Studio field shapes unverified)
 
 Goal: never upload the same video twice, even when the file is renamed, moved to another folder, or DriveYT is reinstalled on another machine.
 

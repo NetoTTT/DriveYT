@@ -109,6 +109,9 @@ mod tests {
             processing_started_at: None,
             created_at: 0,
             updated_at: 0,
+            fingerprint: None,
+            content_id: None,
+            linked: false,
         }
     }
 

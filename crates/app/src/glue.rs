@@ -557,7 +557,11 @@ impl Ctx {
             .into_iter()
             .filter(|j| vm::job_matches_filter(j, st.job_filter))
             .map(|j| {
-                let (status, tone) = vm::job_status(j.state);
+                let (status, tone) = if j.linked {
+                    ("Duplicate, linked", 2)
+                } else {
+                    vm::job_status(j.state)
+                };
                 let uploading = j.state == UploadState::Uploading;
                 let speed = uploading
                     .then(|| st.speed.sample(j.id, j.uploaded_bytes, now))
@@ -873,11 +877,14 @@ impl Ctx {
             ..Default::default()
         };
         if let Some(rep) = self.report(self.service.enqueue(&paths, &opts)) {
-            self.status(format!(
-                "Queued {}, skipped {}",
-                rep.added.len(),
-                rep.skipped.len()
-            ));
+            let mut msg = format!("Queued {}, skipped {}", rep.added.len(), rep.skipped.len());
+            if let Some((path, video)) = rep.possible_duplicates.first() {
+                msg.push_str(&format!(
+                    "; possible duplicate: {path} looks like video {video} ({} total)",
+                    rep.possible_duplicates.len()
+                ));
+            }
+            self.status(msg);
         }
     }
 }
@@ -1489,6 +1496,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
                 description: desc.to_string(),
                 visibility: visibility_at(vis),
                 made_for_kids: None,
+                tags: None,
             };
             c.rt.spawn(async move {
                 let r = svc.edit_metadata(&id, meta).await;

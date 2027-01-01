@@ -219,14 +219,20 @@ impl AppService {
         let meta_changed = visibility.is_some() || made_for_kids.is_some();
         if meta_changed {
             self.acquire(ActionClass::Write)?;
-            let meta = VideoMetadata {
+            let mut meta = VideoMetadata {
                 title: video.title.clone(),
                 description: video.description.clone(),
                 visibility: visibility.unwrap_or(video.visibility),
                 made_for_kids,
+                tags: None,
             };
+            self.keep_marker(id, &mut meta);
             self.driver.set_metadata(id, &meta).await?;
             video.visibility = meta.visibility;
+            video.description = meta.description.clone();
+            if let Some(t) = meta.tags.clone() {
+                video.tags = t;
+            }
             if made_for_kids.is_some() {
                 video.made_for_kids = made_for_kids;
             }

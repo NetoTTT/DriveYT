@@ -51,6 +51,10 @@ pub struct Video {
     pub view_count: Option<u64>,
     #[serde(default)]
     pub made_for_kids: Option<bool>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub content_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +130,13 @@ pub struct UploadJob {
     pub processing_started_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub content_id: Option<String>,
+    /// Matched an existing video by content id and was linked instead of uploaded.
+    #[serde(default)]
+    pub linked: bool,
 }
 
 impl UploadJob {

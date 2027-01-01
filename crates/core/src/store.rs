@@ -147,6 +147,20 @@ CREATE TABLE watch_files (
 ALTER TABLE watched_folders ADD COLUMN pending_confirm INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE watched_folders ADD COLUMN bulk_approved INTEGER NOT NULL DEFAULT 0;
 "#,
+    r#"
+ALTER TABLE videos ADD COLUMN tags TEXT;
+ALTER TABLE videos ADD COLUMN content_id TEXT;
+CREATE INDEX videos_content_id ON videos(profile_id, content_id);
+ALTER TABLE upload_jobs ADD COLUMN fingerprint TEXT;
+ALTER TABLE upload_jobs ADD COLUMN content_id TEXT;
+ALTER TABLE upload_jobs ADD COLUMN linked INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE fingerprints (
+    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    content_id TEXT NOT NULL,
+    PRIMARY KEY (profile_id, fingerprint, content_id)
+);
+"#,
 ];
 
 mod watch;
@@ -597,14 +611,17 @@ impl Store {
         {
             let mut st = tx.prepare(
                 "INSERT INTO videos (profile_id, id, title, description, visibility, duration_secs,
-                 thumbnail_url, status, published_at, view_count, synced_at, made_for_kids)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 thumbnail_url, status, published_at, view_count, synced_at, made_for_kids,
+                 tags, content_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(profile_id, id) DO UPDATE SET title = excluded.title,
                  description = excluded.description, visibility = excluded.visibility,
                  duration_secs = excluded.duration_secs, thumbnail_url = excluded.thumbnail_url,
                  status = excluded.status, published_at = excluded.published_at,
                  view_count = excluded.view_count, synced_at = excluded.synced_at,
-                 made_for_kids = COALESCE(excluded.made_for_kids, videos.made_for_kids)",
+                 made_for_kids = COALESCE(excluded.made_for_kids, videos.made_for_kids),
+                 tags = COALESCE(excluded.tags, videos.tags),
+                 content_id = COALESCE(excluded.content_id, videos.content_id)",
             )?;
             let at = now();
             for v in videos {
@@ -620,7 +637,12 @@ impl Store {
                     v.published_at,
                     v.view_count.map(|c| c as i64),
                     at,
-                    v.made_for_kids
+                    v.made_for_kids,
+                    (!v.tags.is_empty()).then(|| v.tags.join("\n")),
+                    v.content_id
+                        .clone()
+                        .filter(|c| crate::identity::is_valid_id(c))
+                        .or_else(|| crate::identity::parse_marker(&v.tags, &v.description))
                 ])?;
             }
         }
@@ -640,11 +662,17 @@ impl Store {
             published_at: r.get(7)?,
             view_count: r.get::<_, Option<i64>>(8)?.map(|c| c as u64),
             made_for_kids: r.get(9)?,
+            tags: r
+                .get::<_, Option<String>>(10)?
+                .map(|t| t.split('\n').map(str::to_string).collect())
+                .unwrap_or_default(),
+            content_id: r.get(11)?,
         })
     }
 
     const VIDEO_COLS: &'static str = "v.id, v.title, v.description, v.visibility, v.duration_secs,
-        v.thumbnail_url, v.status, v.published_at, v.view_count, v.made_for_kids";
+        v.thumbnail_url, v.status, v.published_at, v.view_count, v.made_for_kids, v.tags,
+        v.content_id";
 
     pub fn get_video(&self, profile: ProfileId, id: &str) -> CoreResult<Video> {
         let sql = format!(
@@ -742,6 +770,77 @@ impl Store {
         Self::expect_one(n, || format!("video {id}"))
     }
 
+    // Video identity
+
+    pub fn record_fingerprint(
+        &self,
+        profile: ProfileId,
+        fingerprint: &str,
+        content_id: &str,
+    ) -> CoreResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO fingerprints (profile_id, fingerprint, content_id)
+             VALUES (?1, ?2, ?3)",
+            params![profile, fingerprint, content_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn content_ids_for_fingerprint(
+        &self,
+        profile: ProfileId,
+        fingerprint: &str,
+    ) -> CoreResult<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT content_id FROM fingerprints WHERE profile_id = ?1 AND fingerprint = ?2",
+        )?;
+        Ok(st
+            .query_map(params![profile, fingerprint], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Video carrying `content_id`: a cached channel video first, else a job that created one.
+    pub fn video_for_content_id(
+        &self,
+        profile: ProfileId,
+        content_id: &str,
+        exclude_job: Option<JobId>,
+    ) -> CoreResult<Option<VideoId>> {
+        let cached: Option<VideoId> = self
+            .conn
+            .query_row(
+                "SELECT id FROM videos WHERE profile_id = ?1 AND content_id = ?2 ORDER BY id LIMIT 1",
+                params![profile, content_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if cached.is_some() {
+            return Ok(cached);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT video_id FROM upload_jobs WHERE profile_id = ?1 AND content_id = ?2
+                 AND video_id IS NOT NULL AND state NOT IN ('failed', 'cancelled')
+                 AND id != ?3 ORDER BY id LIMIT 1",
+                params![profile, content_id, exclude_job.unwrap_or(-1)],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Whether some channel video has a content id that no local fingerprint points to
+    /// (e.g. after a reinstall), so a fingerprint miss still needs the full hash.
+    pub fn has_unfingerprinted_ids(&self, profile: ProfileId) -> CoreResult<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM videos v WHERE v.profile_id = ?1
+             AND v.content_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM fingerprints f
+             WHERE f.profile_id = ?1 AND f.content_id = v.content_id))",
+            [profile],
+            |r| r.get(0),
+        )?)
+    }
+
     // Upload jobs
 
     pub fn create_job(&self, j: &NewUploadJob) -> CoreResult<UploadJob> {
@@ -771,7 +870,7 @@ impl Store {
         "id, profile_id, path, title, description, visibility, folder_id,
         state, video_id, delete_local_after, local_deleted, attempts, error, created_at, updated_at,
         file_size, upload_offset, upload_session, next_attempt_at, resume_state, verified_at,
-        local_duration_secs, processing_started_at, made_for_kids";
+        local_duration_secs, processing_started_at, made_for_kids, fingerprint, content_id, linked";
 
     fn job_row(r: &Row) -> rusqlite::Result<UploadJob> {
         let state: String = r.get(7)?;
@@ -802,6 +901,9 @@ impl Store {
             local_duration_secs: r.get(21)?,
             processing_started_at: r.get(22)?,
             made_for_kids: r.get(23)?,
+            fingerprint: r.get(24)?,
+            content_id: r.get(25)?,
+            linked: r.get(26)?,
         })
     }
 
@@ -834,7 +936,8 @@ impl Store {
              folder_id = ?6, state = ?7, video_id = ?8, delete_local_after = ?9, local_deleted = ?10,
              attempts = ?11, error = ?12, updated_at = ?13, file_size = ?14, upload_offset = ?15,
              upload_session = ?16, next_attempt_at = ?17, resume_state = ?18, verified_at = ?19,
-             local_duration_secs = ?20, processing_started_at = ?21, made_for_kids = ?22
+             local_duration_secs = ?20, processing_started_at = ?21, made_for_kids = ?22,
+             fingerprint = ?23, content_id = ?24, linked = ?25
              WHERE id = ?1",
             params![
                 j.id,
@@ -858,7 +961,10 @@ impl Store {
                 j.verified_at,
                 j.local_duration_secs,
                 j.processing_started_at,
-                j.made_for_kids
+                j.made_for_kids,
+                j.fingerprint,
+                j.content_id,
+                j.linked
             ],
         )?;
         Self::expect_one(n, || format!("job {}", j.id))?;

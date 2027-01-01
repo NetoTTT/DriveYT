@@ -469,6 +469,7 @@ mod tests {
             folder_id: None,
             file_size: None,
             uploaded_bytes: 0,
+            linked: false,
         }
     }
 

@@ -13,6 +13,7 @@ it is trusted. Source of truth for the shapes: `crates/studio/src/payloads.rs` a
 | `upload/createvideo` | `create_video` | whole body: `resourceId.scottyResourceId.id`, `initialMetadata` keys, `privacy.newPrivacy: "PRIVATE"` (not the `VIDEO_PRIVACY_*` form), `presumedShort`; response `videoId` location (top level vs `contents.uploadFeedbackItemRenderer...`) |
 | `video_manager/metadata_update` | `metadata_update` | `privacy.newPrivacy` enum form, response `resultCode` values besides `UPDATE_SUCCESS` |
 | `video_manager/metadata_update` (audience) | `made_for_kids_value` | `madeForKids.newMfk` key and the `VIDEO_MADE_FOR_KIDS_MFK`/`_NOT_MFK` values (taken from the editor radio names); also sent in `upload/createvideo` `initialMetadata` |
+| `video_manager/metadata_update` (tags) | `tags_value` | `tags.newTags: [..]` key and that it replaces all tags; also sent in `upload/createvideo` `initialMetadata.tags` with the `dyt:<id>` description line when the content id is known before upload |
 | `video_manager/metadata_update` (thumbnail) | `metadata_update_thumbnail` | `videoStill.operation` and `image.dataUri` shape |
 | `video/delete` | `video_delete` | body `{"videoId"}`; Studio may use `creator/enqueue_creator_bulk_delete` instead |
 | `playlist/create` | `playlist_create` | `privacyStatus` enum form (`PRIVATE` vs `PLAYLIST_PRIVACY_*`), response `playlistId` key |
@@ -21,7 +22,7 @@ it is trusted. Source of truth for the shapes: `crates/studio/src/payloads.rs` a
 | `creator/list_creator_playlists` | `list_creator_playlists` | filter/order/mask names, `videoCount` type |
 | `creator/list_creator_playlist_videos` | `list_creator_playlist_videos` | endpoint path, body, and which array key holds items (`videos`/`items`/`playlistVideos`) |
 | `creator/get_creator_videos` | `get_creator_videos` | body `{"videoIds", "mask"}` |
-| `creator/list_creator_videos` | `list_creator_videos` | order enum names other than date desc, the mask fields `statusDetails`, `uploadErrorMessage`, `processingFailureReason` |
+| `creator/list_creator_videos` | `list_creator_videos` | order enum names other than date desc, the mask fields `tags`, `statusDetails`, `uploadErrorMessage`, `processingFailureReason` |
 
 ## Response fields
 
@@ -32,6 +33,8 @@ it is trusted. Source of truth for the shapes: `crates/studio/src/payloads.rs` a
   `processingFailureReason`, `uploadErrorMessage` (string or `{simpleText|runs|message}`).
 - `videoPrechecks.copyrightPrechecksDone: false` mapped to checks in progress.
 - In-flight enums: `VIDEO_STATUS_FAILED`, `VIDEO_STATUS_REJECTED`, `DRAFT_STATUS_DRAFT`.
+
+- `tags` in video responses: parsed leniently as a string array, `{tags|newTags|values|items: [...]}`, an array of `{tag|value|text|name}` objects, or a comma-separated string. Whether list results carry tags/description at all is unknown; missing ones are fetched with `get_creator_videos`.
 
 ## Error shapes
 

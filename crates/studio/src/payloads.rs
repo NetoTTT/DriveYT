@@ -1,4 +1,5 @@
 use driveyt_core::driver::{ProcessingInfo, VideoMetadata, VideoPage};
+use driveyt_core::identity;
 use driveyt_core::models::{Video, Visibility};
 use driveyt_core::thumbnails::ThumbnailImage;
 use driveyt_core::{CoreError, CoreResult};
@@ -66,6 +67,7 @@ fn video_mask() -> Value {
         "videoId": true,
         "title": true,
         "description": true,
+        "tags": true,
         "privacy": true,
         "channelId": true,
         "timePublishedSeconds": true,
@@ -154,7 +156,15 @@ pub fn metadata_update(video_id: &str, meta: &VideoMetadata) -> Value {
     if let Some(k) = meta.made_for_kids {
         body["madeForKids"] = made_for_kids_value(k);
     }
+    if let Some(t) = &meta.tags {
+        body["tags"] = tags_value(t);
+    }
     body
+}
+
+/// Tags shape is unverified; mirrors the other `new*` fields.
+pub fn tags_value(tags: &[String]) -> Value {
+    json!({ "newTags": tags })
 }
 
 /// Custom thumbnail upload through metadata_update. Shape is unverified against a live save.
@@ -176,20 +186,26 @@ pub fn create_video(
     frontend_upload_id: &str,
     title: &str,
     made_for_kids: bool,
+    content_id: Option<&str>,
 ) -> Value {
-    json!({
+    let description = content_id.map(identity::marker_line).unwrap_or_default();
+    let mut body = json!({
         "resourceId": { "scottyResourceId": { "id": scotty_resource_id } },
         "frontendUploadId": frontend_upload_id,
         "initialMetadata": {
             "title": { "newTitle": title },
-            "description": { "newDescription": "", "shouldSegment": true },
+            "description": { "newDescription": description, "shouldSegment": true },
             "privacy": { "newPrivacy": "PRIVATE" },
             "madeForKids": made_for_kids_value(made_for_kids),
             "draftState": { "isDraft": false }
         },
         "channelId": channel_id,
         "presumedShort": false,
-    })
+    });
+    if let Some(cid) = content_id {
+        body["initialMetadata"]["tags"] = tags_value(&[identity::marker_tag(cid)]);
+    }
+    body
 }
 
 pub fn list_creator_playlists(channel_id: &str, page_token: Option<&str>) -> Value {
@@ -296,6 +312,40 @@ fn lenient_opt_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<S
         .filter(|s| !s.is_empty()))
 }
 
+/// Accepts `["a"]`, `{"tags": [...]}`, `[{"tag"|"value"|"text": "a"}]` or `"a,b"`.
+fn value_tags(v: &Value) -> Vec<String> {
+    match v {
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|t| match t {
+                Value::Object(o) => ["tag", "value", "text", "name"]
+                    .iter()
+                    .find_map(|k| o.get(*k).and_then(value_string)),
+                other => value_string(other),
+            })
+            .filter(|t| !t.trim().is_empty())
+            .collect(),
+        Value::Object(o) => ["tags", "newTags", "values", "items"]
+            .iter()
+            .find_map(|k| o.get(*k))
+            .map(value_tags)
+            .unwrap_or_default(),
+        Value::String(s) => s
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn lenient_tags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Value>::deserialize(d)?
+        .as_ref()
+        .map(value_tags)
+        .unwrap_or_default())
+}
+
 fn lenient_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -361,6 +411,8 @@ pub struct RawVideo {
     pub title: String,
     #[serde(deserialize_with = "lenient_string")]
     pub description: String,
+    #[serde(deserialize_with = "lenient_tags")]
+    pub tags: Vec<String>,
     #[serde(deserialize_with = "lenient_string")]
     pub privacy: String,
     #[serde(deserialize_with = "lenient_opt_string")]
@@ -402,10 +454,12 @@ impl RawVideo {
             status: self.status.clone(),
             published_at: self.time_published_seconds.map(|s| s as i64),
             view_count: self.metrics.view_count,
+            content_id: identity::parse_marker(&self.tags, &self.description),
             id: self.video_id,
             title: self.title,
             description: self.description,
             made_for_kids: None,
+            tags: self.tags,
         }
     }
 
@@ -853,8 +907,18 @@ mod tests {
             description: "D".into(),
             visibility: Visibility::Unlisted,
             made_for_kids: None,
+            tags: None,
         };
         let b = metadata_update("v1", &meta);
+        assert!(b.get("tags").is_none());
+        let tagged = VideoMetadata {
+            tags: Some(vec!["dytx".into()]),
+            ..meta.clone()
+        };
+        assert_eq!(
+            metadata_update("v1", &tagged)["tags"]["newTags"],
+            json!(["dytx"])
+        );
         assert_eq!(b["externalVideoId"], "v1");
         assert_eq!(b["title"]["newTitle"], "T");
         assert_eq!(b["description"]["newDescription"], "D");
@@ -891,13 +955,25 @@ mod tests {
 
     #[test]
     fn create_video_roundtrip() {
-        let b = create_video("UC1", "scotty", "fe-1", "Title", false);
+        let b = create_video("UC1", "scotty", "fe-1", "Title", false, None);
+        assert_eq!(b["initialMetadata"]["description"]["newDescription"], "");
+        assert!(b["initialMetadata"].get("tags").is_none());
+        let id = "a".repeat(32);
+        let m = create_video("UC1", "s", "f", "T", false, Some(&id));
+        assert_eq!(
+            m["initialMetadata"]["description"]["newDescription"],
+            format!("dyt:{id}")
+        );
+        assert_eq!(
+            m["initialMetadata"]["tags"]["newTags"],
+            json!([format!("dyt{id}")])
+        );
         assert_eq!(
             b["initialMetadata"]["madeForKids"]["newMfk"],
             "VIDEO_MADE_FOR_KIDS_NOT_MFK"
         );
         assert_eq!(
-            create_video("UC1", "s", "f", "T", true)["initialMetadata"]["madeForKids"]["newMfk"],
+            create_video("UC1", "s", "f", "T", true, None)["initialMetadata"]["madeForKids"]["newMfk"],
             "VIDEO_MADE_FOR_KIDS_MFK"
         );
         assert_eq!(b["resourceId"]["scottyResourceId"]["id"], "scotty");
@@ -912,6 +988,33 @@ mod tests {
         assert_eq!(
             parse_scotty_resource_id(r#"{"scottyResourceId":"s1"}"#).unwrap(),
             "s1"
+        );
+    }
+
+    #[test]
+    fn tags_and_marker_parse_leniently() {
+        let id = "b".repeat(32);
+        for tags in [
+            json!([format!("dyt{id}"), "x"]),
+            json!({"tags": [format!("dyt{id}")]}),
+            json!([{"tag": format!("dyt{id}")}]),
+            json!(format!("x, dyt{id}")),
+        ] {
+            let body = json!({"videos": [{"videoId": "v", "tags": tags}]}).to_string();
+            let v = parse_raw_videos(&body).unwrap().remove(0).into_video();
+            assert_eq!(v.content_id.as_deref(), Some(id.as_str()), "{body}");
+        }
+        let body = json!({"videos": [{"videoId": "v", "tags": 5,
+            "description": format!("Hi
+dyt:{id}")}]})
+        .to_string();
+        let v = parse_raw_videos(&body).unwrap().remove(0).into_video();
+        assert!(v.tags.is_empty());
+        assert_eq!(v.content_id.as_deref(), Some(id.as_str()));
+        assert!(
+            get_creator_videos(&["v"])["mask"]["tags"]
+                .as_bool()
+                .unwrap()
         );
     }
 

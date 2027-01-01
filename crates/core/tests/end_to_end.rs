@@ -200,6 +200,7 @@ fn full_user_flow_survives_restart() {
             description: "New description".into(),
             visibility: Visibility::Public,
             made_for_kids: None,
+            tags: None,
         },
     ))
     .unwrap();

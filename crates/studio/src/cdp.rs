@@ -43,6 +43,8 @@ pub struct UploadSession {
     pub title: String,
     #[serde(default)]
     pub made_for_kids: bool,
+    #[serde(default)]
+    pub content_id: Option<String>,
 }
 
 impl UploadSession {
@@ -299,6 +301,7 @@ impl CdpStudioDriver {
                     &session.frontend_upload_id,
                     &session.title,
                     session.made_for_kids,
+                    session.content_id.as_deref(),
                 ),
             )
             .await?;
@@ -375,6 +378,7 @@ impl StudioDriver for CdpStudioDriver {
             frontend_upload_id: fid,
             title: req.title.clone(),
             made_for_kids: req.made_for_kids,
+            content_id: req.content_id.clone(),
         }
         .encode())
     }
@@ -523,8 +527,11 @@ mod tests {
             frontend_upload_id: "f".into(),
             title: "t".into(),
             made_for_kids: true,
+            content_id: Some("c".into()),
         };
         assert_eq!(UploadSession::decode(&s.encode()).unwrap(), s);
+        let old = r#"{"url":"u","frontend_upload_id":"f","title":"t"}"#;
+        assert_eq!(UploadSession::decode(old).unwrap().content_id, None);
         assert!(matches!(
             UploadSession::decode("nope"),
             Err(CoreError::NotFound(_))

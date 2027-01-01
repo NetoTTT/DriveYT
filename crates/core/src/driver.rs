@@ -38,6 +38,8 @@ pub struct UploadRequest {
     pub file_size: u64,
     pub title: String,
     pub made_for_kids: bool,
+    /// Known before the upload starts: the driver may send the marker with the initial metadata.
+    pub content_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -53,6 +55,8 @@ pub struct VideoMetadata {
     pub visibility: Visibility,
     /// `None` leaves the audience setting untouched.
     pub made_for_kids: Option<bool>,
+    /// `None` leaves the tags untouched; `Some` replaces all of them.
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -184,6 +188,8 @@ struct MockSession {
     total: u64,
     offset: u64,
     video_id: Option<VideoId>,
+    title: String,
+    content_id: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -209,6 +215,8 @@ pub struct MockDriver {
     pub live: bool,
     /// Page size for list_playlist_items (0 = everything in one page).
     pub playlist_page_size: usize,
+    /// list_videos leaves out tags and descriptions, like a narrow list mask.
+    pub list_omits_details: bool,
     state: Mutex<MockState>,
 }
 
@@ -220,6 +228,7 @@ impl Default for MockDriver {
             polls_until_processed: 0,
             live: false,
             playlist_page_size: 0,
+            list_omits_details: false,
             state: Mutex::default(),
         }
     }
@@ -342,6 +351,17 @@ fn finish(st: &mut MockState, session: &str, polls: u32) -> CoreResult<UploadPro
         st.next_id += 1;
         let id = format!("vid{}", st.next_id);
         st.polls_left.insert(id.clone(), polls);
+        if let Some(cid) = &s.content_id {
+            st.metadata.insert(
+                id.clone(),
+                VideoMetadata {
+                    title: s.title.clone(),
+                    description: crate::identity::marker_line(cid),
+                    tags: Some(vec![crate::identity::marker_tag(cid)]),
+                    ..Default::default()
+                },
+            );
+        }
         st.sessions.get_mut(session).unwrap().video_id = Some(id.clone());
         video_id = Some(id);
     }
@@ -349,6 +369,19 @@ fn finish(st: &mut MockState, session: &str, polls: u32) -> CoreResult<UploadPro
         offset: s.offset,
         video_id,
     })
+}
+
+fn uploaded_video(st: &MockState, id: &VideoId) -> Video {
+    let meta = st.metadata.get(id);
+    Video {
+        id: id.clone(),
+        title: meta.map_or_else(|| id.clone(), |m| m.title.clone()),
+        description: meta.map(|m| m.description.clone()).unwrap_or_default(),
+        visibility: meta.map(|m| m.visibility).unwrap_or_default(),
+        tags: meta.and_then(|m| m.tags.clone()).unwrap_or_default(),
+        duration_secs: Some(60),
+        ..Default::default()
+    }
 }
 
 #[async_trait]
@@ -383,14 +416,13 @@ impl StudioDriver for MockDriver {
             .collect();
         uploaded.sort();
         for id in uploaded {
-            let meta = st.metadata.get(id);
-            videos.push(Video {
-                id: id.clone(),
-                title: meta.map_or_else(|| id.clone(), |m| m.title.clone()),
-                description: meta.map(|m| m.description.clone()).unwrap_or_default(),
-                visibility: meta.map(|m| m.visibility).unwrap_or_default(),
-                ..Default::default()
-            });
+            videos.push(uploaded_video(&st, id));
+        }
+        if self.list_omits_details {
+            for v in &mut videos {
+                v.description.clear();
+                v.tags.clear();
+            }
         }
         Ok(VideoPage {
             videos,
@@ -399,11 +431,14 @@ impl StudioDriver for MockDriver {
     }
 
     async fn get_video(&self, id: &VideoId) -> CoreResult<Video> {
-        self.videos
-            .iter()
-            .find(|v| &v.id == id)
-            .cloned()
-            .ok_or_else(|| CoreError::NotFound(id.clone()))
+        if let Some(v) = self.videos.iter().find(|v| &v.id == id) {
+            return Ok(v.clone());
+        }
+        let st = self.state.lock().unwrap();
+        if st.polls_left.contains_key(id) {
+            return Ok(uploaded_video(&st, id));
+        }
+        Err(CoreError::NotFound(id.clone()))
     }
 
     async fn start_upload(&self, req: &UploadRequest) -> CoreResult<String> {
@@ -416,6 +451,8 @@ impl StudioDriver for MockDriver {
                 total: req.file_size,
                 offset: 0,
                 video_id: None,
+                title: req.title.clone(),
+                content_id: req.content_id.clone(),
             },
         );
         Ok(session)
@@ -451,7 +488,11 @@ impl StudioDriver for MockDriver {
 
     async fn set_metadata(&self, id: &VideoId, meta: &VideoMetadata) -> CoreResult<()> {
         let mut st = self.enter(MockOp::Metadata)?;
-        st.metadata.insert(id.clone(), meta.clone());
+        let mut meta = meta.clone();
+        if meta.tags.is_none() {
+            meta.tags = st.metadata.get(id).and_then(|m| m.tags.clone());
+        }
+        st.metadata.insert(id.clone(), meta);
         Ok(())
     }
 

@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use futures::future::join_all;
@@ -6,6 +7,7 @@ use futures::future::join_all;
 use crate::deletion::{DeleteDecision, DeletionPolicy};
 use crate::driver::{StudioDriver, UploadRequest, VideoMetadata};
 use crate::error::{CoreError, CoreResult};
+use crate::identity::{self, StreamHasher};
 use crate::models::{JobId, ProfileId, Timestamp, UploadJob, UploadState};
 use crate::rate_limit::{ActionClass, Denied, RateLimiter, RateLimits};
 use crate::store::{self, QueuePause, Store};
@@ -91,6 +93,21 @@ impl QueueConfig {
     }
 }
 
+/// Largest gap the upload hasher catches up inline (e.g. after a resume); beyond it the
+/// content id is computed in the background once the upload is done.
+const MAX_HASH_CATCHUP: u64 = 64 << 20;
+
+/// Runs blocking work on its own thread so the async executor is not stalled.
+pub(crate) async fn background<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.await.ok()
+}
+
 enum Step {
     Continue,
     Wait(Timestamp),
@@ -107,6 +124,7 @@ pub struct UploadQueue {
     in_flight: Mutex<HashSet<JobId>>,
     limiter: Arc<RateLimiter>,
     breaker: Mutex<Breaker>,
+    hashers: Mutex<HashMap<JobId, Option<StreamHasher>>>,
 }
 
 #[derive(Debug, Default)]
@@ -154,6 +172,7 @@ impl UploadQueue {
                 consecutive: 0,
                 pause,
             }),
+            hashers: Mutex::default(),
         }
     }
 
@@ -462,6 +481,9 @@ impl UploadQueue {
                 if size == 0 {
                     return Err(CoreError::Invalid("local file is empty".into()));
                 }
+                if self.link_duplicate(job, size).await? {
+                    return Ok(Step::Continue);
+                }
                 if let Some(at) = self.acquire(job, ActionClass::UploadStart)? {
                     return Ok(Step::Wait(at));
                 }
@@ -470,8 +492,10 @@ impl UploadQueue {
                     file_size: size,
                     title: job.title.clone(),
                     made_for_kids: job.made_for_kids,
+                    content_id: job.content_id.clone(),
                 };
                 let session = self.driver.start_upload(&req).await?;
+                self.hashers().remove(&job.id);
                 job.file_size = Some(size);
                 job.upload_offset = 0;
                 job.upload_session = Some(session);
@@ -484,11 +508,20 @@ impl UploadQueue {
                     .video_id
                     .clone()
                     .ok_or_else(|| CoreError::Invalid("created job has no video id".into()))?;
+                self.ensure_content_id(job).await?;
+                let (description, tags) = match &job.content_id {
+                    Some(cid) => (
+                        identity::with_marker(&job.description, cid),
+                        Some(vec![identity::marker_tag(cid)]),
+                    ),
+                    None => (job.description.clone(), None),
+                };
                 let meta = VideoMetadata {
                     title: job.title.clone(),
-                    description: job.description.clone(),
+                    description,
                     visibility: job.visibility,
                     made_for_kids: Some(job.made_for_kids),
+                    tags,
                 };
                 if let Some(at) = self.acquire(job, ActionClass::Write)? {
                     return Ok(Step::Wait(at));
@@ -620,6 +653,7 @@ impl UploadQueue {
             Ok(p) => p,
             Err(CoreError::NotFound(_)) => {
                 self.event(job.id, "session_expired", &session)?;
+                self.hashers().remove(&job.id);
                 job.upload_session = None;
                 job.upload_offset = 0;
                 job.state = UploadState::Queued;
@@ -628,11 +662,13 @@ impl UploadQueue {
             Err(e) => return Err(e),
         };
         loop {
+            self.feed_hash(job, progress.offset.min(total), total);
             if progress.offset != job.upload_offset {
                 job.upload_offset = progress.offset;
                 self.save(job)?;
             }
             if let Some(id) = progress.video_id {
+                self.feed_hash(job, total, total);
                 job.video_id = Some(id);
                 job.upload_offset = total.max(progress.offset);
                 job.state = UploadState::Created;
@@ -643,6 +679,107 @@ impl UploadQueue {
                 .upload_chunk(&session, &job.path, job.upload_offset, total)
                 .await?;
         }
+    }
+
+    fn hashers(&self) -> std::sync::MutexGuard<'_, HashMap<JobId, Option<StreamHasher>>> {
+        self.hashers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hashes the bytes sent so far; the content id is set once the whole file went through.
+    fn feed_hash(&self, job: &mut UploadJob, to: u64, total: u64) {
+        if job.content_id.is_some() || job.fingerprint.is_none() {
+            return;
+        }
+        let path = Path::new(&job.path);
+        let mut map = self.hashers();
+        let slot = map
+            .entry(job.id)
+            .or_insert_with(|| Some(StreamHasher::default()));
+        let Some(h) = slot else { return };
+        if to.saturating_sub(h.offset()) > MAX_HASH_CATCHUP {
+            *slot = None;
+            return;
+        }
+        if h.feed_to(path, to).is_err() {
+            *slot = None;
+            return;
+        }
+        if total > 0 && h.offset() == total {
+            job.content_id = Some(h.finish());
+            map.remove(&job.id);
+        }
+    }
+
+    async fn ensure_content_id(&self, job: &mut UploadJob) -> CoreResult<()> {
+        self.hashers().remove(&job.id);
+        if job.content_id.is_none() && job.fingerprint.is_some() {
+            let path = PathBuf::from(&job.path);
+            job.content_id = background(move || identity::content_id_of_file(&path).ok())
+                .await
+                .flatten();
+        }
+        if let (Some(fp), Some(cid)) = (&job.fingerprint, &job.content_id) {
+            self.with_store(|s| s.record_fingerprint(self.profile, fp, cid))?;
+        }
+        Ok(())
+    }
+
+    /// Links the job to an existing video when the file's content id is already known.
+    /// The full hash is only computed for a fingerprint match, or when the channel has ids
+    /// no local fingerprint points to (e.g. after a reinstall).
+    async fn link_duplicate(&self, job: &mut UploadJob, size: u64) -> CoreResult<bool> {
+        if job.fingerprint.is_none() && Path::new(&job.path).is_file() {
+            let path = PathBuf::from(&job.path);
+            job.fingerprint = background(move || identity::fingerprint(&path).ok())
+                .await
+                .flatten();
+        }
+        let Some(fp) = job.fingerprint.clone() else {
+            return Ok(false);
+        };
+        if job.content_id.is_none() {
+            let need_full = self.with_store(|s| {
+                let known = s
+                    .content_ids_for_fingerprint(self.profile, &fp)?
+                    .into_iter()
+                    .any(|c| {
+                        s.video_for_content_id(self.profile, &c, Some(job.id))
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    });
+                Ok(known || s.has_unfingerprinted_ids(self.profile)?)
+            })?;
+            if !need_full {
+                return Ok(false);
+            }
+            let path = PathBuf::from(&job.path);
+            job.content_id = background(move || identity::content_id_of_file(&path).ok())
+                .await
+                .flatten();
+        }
+        let Some(cid) = job.content_id.clone() else {
+            return Ok(false);
+        };
+        let Some(video) = self.with_store(|s| {
+            let v = s.video_for_content_id(self.profile, &cid, Some(job.id))?;
+            if v.is_some() {
+                s.record_fingerprint(self.profile, &fp, &cid)?;
+            }
+            Ok(v)
+        })?
+        else {
+            return Ok(false);
+        };
+        self.event(job.id, "duplicate", &format!("linked to {video}"))?;
+        job.video_id = Some(video);
+        job.linked = true;
+        job.file_size = Some(size);
+        job.upload_offset = size;
+        job.delete_local_after = false;
+        job.state = UploadState::Verified;
+        job.verified_at = Some(self.clock.now());
+        Ok(true)
     }
 
     pub fn unblock(&self, state: UploadState) -> CoreResult<usize> {

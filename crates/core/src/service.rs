@@ -19,6 +19,8 @@ use crate::store::{Store, VideoQuery, VideoSort};
 use crate::thumbnails::{ThumbnailCache, load_thumbnail};
 
 mod bulk;
+#[cfg(test)]
+mod identity_tests;
 mod watch;
 pub use bulk::{BulkEdit, BulkItemResult, BulkReport};
 pub use watch::{
@@ -32,6 +34,7 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 ];
 
 pub const DEFAULT_PAGE_SIZE: u32 = 50;
+pub const MARKER_FETCHES_PER_REFRESH: usize = 25;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceEvent {
@@ -136,6 +139,9 @@ pub struct MirrorReport {
 pub struct EnqueueReport {
     pub added: Vec<JobId>,
     pub skipped: Vec<(String, String)>,
+    /// Added anyway: (path, video id) of a channel video without a DriveYT marker that has
+    /// the same title and duration.
+    pub possible_duplicates: Vec<(String, VideoId)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +165,8 @@ pub struct JobRow {
     pub folder_id: Option<FolderId>,
     pub file_size: Option<u64>,
     pub uploaded_bytes: u64,
+    /// Same content as an existing video: linked to `video_id` instead of uploaded.
+    pub linked: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -247,6 +255,7 @@ fn job_row(j: &UploadJob) -> JobRow {
         folder_id: j.folder_id,
         file_size: j.file_size,
         uploaded_bytes: j.upload_offset,
+        linked: j.linked,
     }
 }
 
@@ -519,10 +528,17 @@ impl AppService {
     pub async fn refresh_videos(&self) -> CoreResult<usize> {
         let mut token = None;
         let mut seen = HashSet::new();
+        let mut bare = Vec::new();
         loop {
             self.acquire(ActionClass::Read)?;
             let page = self.driver.list_videos(token.take()).await?;
             seen.extend(page.videos.iter().map(|v| v.id.clone()));
+            bare.extend(
+                page.videos
+                    .iter()
+                    .filter(|v| v.tags.is_empty() && v.description.is_empty())
+                    .map(|v| v.id.clone()),
+            );
             self.with_store(|s| s.upsert_videos(self.profile, &page.videos))?;
             match page.next_token {
                 Some(t) if !t.is_empty() => token = Some(t),
@@ -537,12 +553,53 @@ impl AppService {
             }
             Ok(())
         })?;
+        self.fill_missing_markers(&bare).await;
         self.synced.store(true, Ordering::SeqCst);
         self.emit(ServiceEvent::VideosChanged);
         Ok(seen.len())
     }
 
     /// Serves from the cache, syncing from Studio on first use.
+    /// Fetches full details for listed videos that came without tags or description and
+    /// have no known content id, a few per refresh, within the read rate limit.
+    async fn fill_missing_markers(&self, ids: &[VideoId]) {
+        let missing: Vec<VideoId> = self
+            .with_store(|s| {
+                Ok(ids
+                    .iter()
+                    .filter(|id| {
+                        s.get_video(self.profile, id)
+                            .is_ok_and(|v| v.content_id.is_none())
+                    })
+                    .take(MARKER_FETCHES_PER_REFRESH)
+                    .cloned()
+                    .collect())
+            })
+            .unwrap_or_default();
+        for id in missing {
+            if self.acquire(ActionClass::Read).is_err() {
+                break;
+            }
+            let Ok(full) = self.driver.get_video(&id).await else {
+                continue;
+            };
+            let Some(cid) = crate::identity::parse_marker(&full.tags, &full.description) else {
+                continue;
+            };
+            let _ = self.with_store(|s| {
+                let mut v = s.get_video(self.profile, &id)?;
+                v.content_id = Some(cid);
+                if v.description.is_empty() {
+                    v.description = full.description;
+                }
+                if v.tags.is_empty() {
+                    v.tags = full.tags;
+                }
+                s.upsert_videos(self.profile, &[v])
+            });
+        }
+    }
+
     pub async fn list_videos(&self, req: &VideoListRequest) -> CoreResult<VideoListPage> {
         if !self.synced.load(Ordering::SeqCst) {
             self.refresh_videos().await?;
@@ -578,9 +635,9 @@ impl AppService {
                     Ok(VideoRow {
                         thumbnail_path: self.thumbnail_path(&v.id),
                         duration_text: format_duration(v.duration_secs),
+                        description: crate::identity::strip_marker(&v.description),
                         id: v.id,
                         title: v.title,
-                        description: v.description,
                         visibility: v.visibility,
                         thumbnail_url: v.thumbnail_url,
                         status: v.status,
@@ -619,11 +676,33 @@ impl AppService {
             .collect())
     }
 
+    /// Cached video with the marker line hidden from the description.
     pub fn video(&self, id: &str) -> CoreResult<Video> {
-        self.with_store(|s| s.get_video(self.profile, id))
+        let mut v = self.with_store(|s| s.get_video(self.profile, id))?;
+        v.description = crate::identity::strip_marker(&v.description);
+        Ok(v)
     }
 
-    pub async fn edit_metadata(&self, id: &str, meta: VideoMetadata) -> CoreResult<()> {
+    /// Re-appends the marker line (and tag when the cached tags miss it) for a video with an id.
+    pub(crate) fn keep_marker(&self, id: &str, meta: &mut VideoMetadata) {
+        let Ok(cached) = self.with_store(|s| s.get_video(self.profile, id)) else {
+            return;
+        };
+        let Some(cid) = cached.content_id.clone() else {
+            return;
+        };
+        meta.description = crate::identity::with_marker(&meta.description, &cid);
+        if meta.tags.is_none()
+            && !cached.tags.is_empty()
+            && crate::identity::id_from_tags(&cached.tags).is_none()
+        {
+            meta.tags = Some(crate::identity::with_marker_tag(&cached.tags, &cid));
+        }
+    }
+
+    pub async fn edit_metadata(&self, id: &str, mut meta: VideoMetadata) -> CoreResult<()> {
+        validate_title_description(&meta.title, &meta.description)?;
+        self.keep_marker(id, &mut meta);
         validate_title_description(&meta.title, &meta.description)?;
         self.acquire(ActionClass::Write)?;
         let id = id.to_string();
@@ -638,6 +717,9 @@ impl AppService {
             v.visibility = meta.visibility;
             if meta.made_for_kids.is_some() {
                 v.made_for_kids = meta.made_for_kids;
+            }
+            if let Some(t) = &meta.tags {
+                v.tags = t.clone();
             }
             s.upsert_videos(self.profile, &[v])
         })?;
@@ -1133,6 +1215,9 @@ impl AppService {
                 continue;
             }
             let job = self.with_store(|s| self.create_upload_job(s, &file, opts))?;
+            if let Some(v) = self.possible_duplicate(&job)? {
+                report.possible_duplicates.push((path.clone(), v));
+            }
             active.insert(path);
             report.added.push(job.id);
         }
@@ -1140,6 +1225,25 @@ impl AppService {
             self.emit(ServiceEvent::QueueChanged);
         }
         Ok(report)
+    }
+
+    /// A cached video without a marker with the same title and duration (within 1 s).
+    fn possible_duplicate(&self, job: &UploadJob) -> CoreResult<Option<VideoId>> {
+        let Some(local) = job.local_duration_secs else {
+            return Ok(None);
+        };
+        let title = job.title.trim().to_lowercase();
+        self.with_store(|s| {
+            Ok(s.list_videos(self.profile, &VideoQuery::default())?
+                .into_iter()
+                .find(|v| {
+                    v.content_id.is_none()
+                        && v.title.trim().to_lowercase() == title
+                        && v.duration_secs
+                            .is_some_and(|d| (d as f64 - local).abs() <= 1.0)
+                })
+                .map(|v| v.id))
+        })
     }
 
     fn create_upload_job(
@@ -1400,7 +1504,7 @@ mod tests {
     use crate::driver::{MockDriver, MockOp};
     use std::sync::atomic::AtomicI64;
 
-    pub(super) struct TestClock(AtomicI64);
+    pub(super) struct TestClock(pub(super) AtomicI64);
     impl Clock for TestClock {
         fn now(&self) -> Timestamp {
             self.0.load(Ordering::SeqCst)
@@ -1915,6 +2019,7 @@ mod tests {
             description: "d".into(),
             visibility: Visibility::Unlisted,
             made_for_kids: Some(true),
+            tags: None,
         };
         block(env.svc.edit_metadata("a", meta.clone())).unwrap();
         assert_eq!(env.driver.metadata_of("a"), Some(meta));
