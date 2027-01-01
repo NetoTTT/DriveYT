@@ -754,10 +754,23 @@ impl AppService {
 
     /// Fetches missing thumbnails for `ids`; returns how many are now cached. Failures are skipped.
     pub async fn fetch_thumbnails(&self, ids: &[VideoId]) -> usize {
+        self.fetch_thumbnails_with(ids, |_| {}).await
+    }
+
+    /// Fetches up to 6 thumbnails at a time and reports each one as soon as it is cached.
+    pub async fn fetch_thumbnails_with(&self, ids: &[VideoId], on_ready: impl Fn(&str)) -> usize {
+        use futures::StreamExt;
+        let mut results = futures::stream::iter(ids.to_vec())
+            .map(|id| async move {
+                let ok = matches!(self.fetch_thumbnail(&id).await, Ok(Some(_)));
+                (id, ok)
+            })
+            .buffer_unordered(6);
         let mut n = 0;
-        for id in ids {
-            if matches!(self.fetch_thumbnail(id).await, Ok(Some(_))) {
+        while let Some((id, ok)) = results.next().await {
+            if ok {
                 n += 1;
+                on_ready(&id);
             }
         }
         n

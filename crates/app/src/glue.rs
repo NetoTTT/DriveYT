@@ -476,9 +476,17 @@ impl Ctx {
         let svc = self.service.clone();
         let weak = self.window.clone();
         self.rt.spawn(async move {
-            if svc.fetch_thumbnails(&ids).await > 0 {
-                let _ = weak.upgrade_in_event_loop(|_| with_ctx(|c| c.load_videos()));
-            }
+            let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            svc.fetch_thumbnails_with(&ids, |_| {
+                if !pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    let pending = pending.clone();
+                    let _ = weak.upgrade_in_event_loop(move |_| {
+                        pending.store(false, std::sync::atomic::Ordering::Release);
+                        with_ctx(|c| c.load_videos());
+                    });
+                }
+            })
+            .await;
         });
     }
 
