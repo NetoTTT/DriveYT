@@ -6,7 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::error::{CoreError, CoreResult};
 use crate::models::*;
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE profiles (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -69,13 +70,19 @@ CREATE TABLE job_events (
     message TEXT NOT NULL
 );
 CREATE INDEX job_events_job ON job_events(job_id);
-"#, r#"
+"#,
+    r#"
 ALTER TABLE upload_jobs ADD COLUMN file_size INTEGER;
 ALTER TABLE upload_jobs ADD COLUMN upload_offset INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE upload_jobs ADD COLUMN upload_session TEXT;
 ALTER TABLE upload_jobs ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE upload_jobs ADD COLUMN resume_state TEXT;
-"#];
+"#,
+    r#"
+ALTER TABLE folders ADD COLUMN auto_delete_local INTEGER;
+ALTER TABLE upload_jobs ADD COLUMN verified_at INTEGER;
+"#,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VideoSort {
@@ -173,9 +180,9 @@ impl Store {
     }
 
     pub fn list_profiles(&self) -> CoreResult<Vec<Profile>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, name, channel_id, browser_profile_dir, created_at FROM profiles ORDER BY id",
-        )?;
+        let mut st = self
+            .conn
+            .prepare("SELECT id, name, channel_id, browser_profile_dir, created_at FROM profiles ORDER BY id")?;
         Ok(st.query_map([], Self::profile_row)?.collect::<Result<_, _>>()?)
     }
 
@@ -230,12 +237,7 @@ impl Store {
         if exists { Err(CoreError::Invalid(format!("folder '{name}' already exists"))) } else { Ok(()) }
     }
 
-    pub fn create_folder(
-        &self,
-        profile: ProfileId,
-        parent: Option<FolderId>,
-        name: &str,
-    ) -> CoreResult<Folder> {
+    pub fn create_folder(&self, profile: ProfileId, parent: Option<FolderId>, name: &str) -> CoreResult<Folder> {
         let name = Self::check_name(name)?;
         if let Some(p) = parent
             && self.folder_profile(p)? != profile
@@ -252,11 +254,7 @@ impl Store {
 
     pub fn get_folder(&self, id: FolderId) -> CoreResult<Folder> {
         self.conn
-            .query_row(
-                "SELECT id, parent_id, name, playlist_id FROM folders WHERE id = ?1",
-                [id],
-                Self::folder_row,
-            )
+            .query_row("SELECT id, parent_id, name, playlist_id FROM folders WHERE id = ?1", [id], Self::folder_row)
             .optional()?
             .ok_or_else(|| CoreError::NotFound(format!("folder {id}")))
     }
@@ -269,11 +267,7 @@ impl Store {
         Ok(st.query_map([profile], Self::folder_row)?.collect::<Result<_, _>>()?)
     }
 
-    pub fn list_child_folders(
-        &self,
-        profile: ProfileId,
-        parent: Option<FolderId>,
-    ) -> CoreResult<Vec<Folder>> {
+    pub fn list_child_folders(&self, profile: ProfileId, parent: Option<FolderId>) -> CoreResult<Vec<Folder>> {
         let mut st = self.conn.prepare(
             "SELECT id, parent_id, name, playlist_id FROM folders WHERE profile_id = ?1
              AND parent_id IS ?2 ORDER BY name COLLATE NOCASE",
@@ -303,16 +297,38 @@ impl Store {
             cursor = self.get_folder(c)?.parent;
         }
         self.check_sibling_free(profile, new_parent, &folder.name, Some(id))?;
-        self.conn
-            .execute("UPDATE folders SET parent_id = ?2 WHERE id = ?1", params![id, new_parent])?;
+        self.conn.execute("UPDATE folders SET parent_id = ?2 WHERE id = ?1", params![id, new_parent])?;
         Ok(())
     }
 
     pub fn set_folder_playlist(&self, id: FolderId, playlist_id: Option<&str>) -> CoreResult<()> {
-        let n = self
-            .conn
-            .execute("UPDATE folders SET playlist_id = ?2 WHERE id = ?1", params![id, playlist_id])?;
+        let n = self.conn.execute("UPDATE folders SET playlist_id = ?2 WHERE id = ?1", params![id, playlist_id])?;
         Self::expect_one(n, || format!("folder {id}"))
+    }
+
+    /// `None` means inherit from the parent folder.
+    pub fn set_folder_auto_delete(&self, id: FolderId, value: Option<bool>) -> CoreResult<()> {
+        let n = self.conn.execute("UPDATE folders SET auto_delete_local = ?2 WHERE id = ?1", params![id, value])?;
+        Self::expect_one(n, || format!("folder {id}"))
+    }
+
+    pub fn folder_auto_delete_setting(&self, id: FolderId) -> CoreResult<Option<bool>> {
+        self.conn
+            .query_row("SELECT auto_delete_local FROM folders WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("folder {id}")))
+    }
+
+    /// Effective opt-in: nearest folder (self or ancestor) with an explicit setting, default off.
+    pub fn folder_auto_delete(&self, id: FolderId) -> CoreResult<bool> {
+        let mut cursor = Some(id);
+        while let Some(c) = cursor {
+            if let Some(v) = self.folder_auto_delete_setting(c)? {
+                return Ok(v);
+            }
+            cursor = self.get_folder(c)?.parent;
+        }
+        Ok(false)
     }
 
     pub fn delete_folder(&self, id: FolderId) -> CoreResult<()> {
@@ -331,10 +347,8 @@ impl Store {
     }
 
     pub fn remove_from_folder(&self, folder: FolderId, video: &str) -> CoreResult<()> {
-        self.conn.execute(
-            "DELETE FROM folder_videos WHERE folder_id = ?1 AND video_id = ?2",
-            params![folder, video],
-        )?;
+        self.conn
+            .execute("DELETE FROM folder_videos WHERE folder_id = ?1 AND video_id = ?2", params![folder, video])?;
         Ok(())
     }
 
@@ -347,9 +361,8 @@ impl Store {
     }
 
     pub fn folder_video_ids(&self, folder: FolderId) -> CoreResult<Vec<VideoId>> {
-        let mut st = self
-            .conn
-            .prepare("SELECT video_id FROM folder_videos WHERE folder_id = ?1 ORDER BY added_at, video_id")?;
+        let mut st =
+            self.conn.prepare("SELECT video_id FROM folder_videos WHERE folder_id = ?1 ORDER BY added_at, video_id")?;
         Ok(st.query_map([folder], |r| r.get(0))?.collect::<Result<_, _>>()?)
     }
 
@@ -427,10 +440,8 @@ impl Store {
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(s) = &q.search {
             args.push(Box::new(format!("%{}%", s.replace('%', "\\%").replace('_', "\\_"))));
-            sql += &format!(
-                " AND (v.title LIKE ?{0} ESCAPE '\\' OR v.description LIKE ?{0} ESCAPE '\\')",
-                args.len() + 1
-            );
+            sql +=
+                &format!(" AND (v.title LIKE ?{0} ESCAPE '\\' OR v.description LIKE ?{0} ESCAPE '\\')", args.len() + 1);
         }
         if let Some(vis) = q.visibility {
             args.push(Box::new(vis.as_str()));
@@ -438,10 +449,7 @@ impl Store {
         }
         if let Some(f) = q.folder_id {
             args.push(Box::new(f));
-            sql += &format!(
-                " AND v.id IN (SELECT video_id FROM folder_videos WHERE folder_id = ?{})",
-                args.len() + 1
-            );
+            sql += &format!(" AND v.id IN (SELECT video_id FROM folder_videos WHERE folder_id = ?{})", args.len() + 1);
         }
         (sql, args)
     }
@@ -456,11 +464,7 @@ impl Store {
             VideoSort::ViewsDesc => "v.view_count DESC, v.id",
         };
         let limit = if q.limit == 0 { -1 } else { q.limit as i64 };
-        let sql = format!(
-            "SELECT {}{filter} ORDER BY {order} LIMIT {limit} OFFSET {}",
-            Self::VIDEO_COLS,
-            q.offset
-        );
+        let sql = format!("SELECT {}{filter} ORDER BY {order} LIMIT {limit} OFFSET {}", Self::VIDEO_COLS, q.offset);
         let mut all: Vec<&dyn rusqlite::ToSql> = vec![&profile];
         all.extend(args.iter().map(|a| a.as_ref()));
         let mut st = self.conn.prepare(&sql)?;
@@ -512,7 +516,7 @@ impl Store {
 
     const JOB_COLS: &'static str = "id, profile_id, path, title, description, visibility, folder_id,
         state, video_id, delete_local_after, local_deleted, attempts, error, created_at, updated_at,
-        file_size, upload_offset, upload_session, next_attempt_at, resume_state";
+        file_size, upload_offset, upload_session, next_attempt_at, resume_state, verified_at";
 
     fn job_row(r: &Row) -> rusqlite::Result<UploadJob> {
         let state: String = r.get(7)?;
@@ -537,6 +541,7 @@ impl Store {
             upload_session: r.get(17)?,
             next_attempt_at: r.get(18)?,
             resume_state: r.get::<_, Option<String>>(19)?.and_then(|s| UploadState::parse(&s)),
+            verified_at: r.get(20)?,
         })
     }
 
@@ -554,9 +559,7 @@ impl Store {
             Self::JOB_COLS
         );
         let mut st = self.conn.prepare(&sql)?;
-        Ok(st
-            .query_map(params![profile, state.map(|s| s.as_str())], Self::job_row)?
-            .collect::<Result<_, _>>()?)
+        Ok(st.query_map(params![profile, state.map(|s| s.as_str())], Self::job_row)?.collect::<Result<_, _>>()?)
     }
 
     pub fn update_job(&self, j: &UploadJob) -> CoreResult<UploadJob> {
@@ -564,7 +567,8 @@ impl Store {
             "UPDATE upload_jobs SET path = ?2, title = ?3, description = ?4, visibility = ?5,
              folder_id = ?6, state = ?7, video_id = ?8, delete_local_after = ?9, local_deleted = ?10,
              attempts = ?11, error = ?12, updated_at = ?13, file_size = ?14, upload_offset = ?15,
-             upload_session = ?16, next_attempt_at = ?17, resume_state = ?18 WHERE id = ?1",
+             upload_session = ?16, next_attempt_at = ?17, resume_state = ?18, verified_at = ?19
+             WHERE id = ?1",
             params![
                 j.id,
                 j.path,
@@ -583,7 +587,8 @@ impl Store {
                 j.upload_offset as i64,
                 j.upload_session,
                 j.next_attempt_at,
-                j.resume_state.map(|s| s.as_str())
+                j.resume_state.map(|s| s.as_str()),
+                j.verified_at
             ],
         )?;
         Self::expect_one(n, || format!("job {}", j.id))?;
@@ -615,9 +620,8 @@ impl Store {
     }
 
     pub fn list_job_events(&self, job: JobId) -> CoreResult<Vec<JobEvent>> {
-        let mut st = self
-            .conn
-            .prepare("SELECT id, job_id, at, kind, message FROM job_events WHERE job_id = ?1 ORDER BY id")?;
+        let mut st =
+            self.conn.prepare("SELECT id, job_id, at, kind, message FROM job_events WHERE job_id = ?1 ORDER BY id")?;
         Ok(st
             .query_map([job], |r| {
                 Ok(JobEvent { id: r.get(0)?, job_id: r.get(1)?, at: r.get(2)?, kind: r.get(3)?, message: r.get(4)? })
@@ -698,6 +702,24 @@ mod tests {
     }
 
     #[test]
+    fn folder_auto_delete_inherits() {
+        let (s, p) = setup();
+        let a = s.create_folder(p, None, "A").unwrap();
+        let b = s.create_folder(p, Some(a.id), "B").unwrap();
+        let c = s.create_folder(p, Some(b.id), "C").unwrap();
+        assert!(!s.folder_auto_delete(c.id).unwrap());
+        s.set_folder_auto_delete(a.id, Some(true)).unwrap();
+        assert!(s.folder_auto_delete(c.id).unwrap());
+        s.set_folder_auto_delete(b.id, Some(false)).unwrap();
+        assert!(!s.folder_auto_delete(c.id).unwrap());
+        assert!(s.folder_auto_delete(a.id).unwrap());
+        s.set_folder_auto_delete(b.id, None).unwrap();
+        assert_eq!(s.folder_auto_delete_setting(b.id).unwrap(), None);
+        assert!(s.folder_auto_delete(c.id).unwrap());
+        assert!(s.set_folder_auto_delete(999, Some(true)).is_err());
+    }
+
+    #[test]
     fn folders_are_scoped_per_profile() {
         let (s, p) = setup();
         let q = s.create_profile("other", None).unwrap().id;
@@ -733,12 +755,13 @@ mod tests {
         s.move_video("v3", f.id, g.id).unwrap();
         assert_eq!(s.folders_of_video(p, "v3").unwrap(), vec![g.id]);
 
-        let ids = |q: &VideoQuery| -> Vec<String> {
-            s.list_videos(p, q).unwrap().into_iter().map(|v| v.id).collect()
-        };
+        let ids = |q: &VideoQuery| -> Vec<String> { s.list_videos(p, q).unwrap().into_iter().map(|v| v.id).collect() };
         assert_eq!(ids(&VideoQuery::default()), ["v2", "v3", "v1"]);
         assert_eq!(ids(&VideoQuery { sort: VideoSort::TitleAsc, ..Default::default() }), ["v1", "v2", "v3"]);
-        assert_eq!(ids(&VideoQuery { sort: VideoSort::ViewsDesc, limit: 2, offset: 1, ..Default::default() }), ["v1", "v3"]);
+        assert_eq!(
+            ids(&VideoQuery { sort: VideoSort::ViewsDesc, limit: 2, offset: 1, ..Default::default() }),
+            ["v1", "v3"]
+        );
         assert_eq!(ids(&VideoQuery { search: Some("100%".into()), ..Default::default() }), ["v2"]);
         assert_eq!(ids(&VideoQuery { search: Some("0%".into()), ..Default::default() }), ["v2"]);
         assert_eq!(ids(&VideoQuery { visibility: Some(Visibility::Public), ..Default::default() }), ["v3"]);

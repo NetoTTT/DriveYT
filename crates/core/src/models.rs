@@ -116,6 +116,7 @@ pub struct UploadJob {
     pub upload_session: Option<String>,
     pub next_attempt_at: Timestamp,
     pub resume_state: Option<UploadState>,
+    pub verified_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

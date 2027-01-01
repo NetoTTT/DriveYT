@@ -32,11 +32,31 @@ pub struct VideoMetadata {
     pub visibility: Visibility,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ProcessingInfo {
     pub status: String,
     pub draft_status: Option<String>,
     pub failure_reason: Option<String>,
+    pub processing_in_progress: bool,
+    pub resolution_sd: Option<String>,
+    pub resolution_hd: Option<String>,
+    pub checks_status: Option<String>,
+    pub length_secs: Option<f64>,
+}
+
+impl ProcessingInfo {
+    pub fn processed(length_secs: f64) -> Self {
+        Self {
+            status: crate::verification::STATUS_PROCESSED.into(),
+            draft_status: Some("DRAFT_STATUS_NONE".into()),
+            failure_reason: None,
+            processing_in_progress: false,
+            resolution_sd: Some(crate::verification::RESOLUTION_DONE.into()),
+            resolution_hd: Some(crate::verification::RESOLUTION_DONE.into()),
+            checks_status: Some(crate::verification::CHECKS_COMPLETED.into()),
+            length_secs: Some(length_secs),
+        }
+    }
 }
 
 #[async_trait]
@@ -135,6 +155,14 @@ impl MockDriver {
         self.state.lock().unwrap().final_status.insert(video.into(), status.into());
     }
 
+    pub fn seed_processed(&self, video: &str) {
+        self.state.lock().unwrap().polls_left.insert(video.into(), 0);
+    }
+
+    pub fn remove_video(&self, video: &str) {
+        self.state.lock().unwrap().polls_left.remove(video);
+    }
+
     pub fn metadata_of(&self, video: &str) -> Option<VideoMetadata> {
         self.state.lock().unwrap().metadata.get(video).cloned()
     }
@@ -190,11 +218,7 @@ impl StudioDriver for MockDriver {
     }
 
     async fn get_video(&self, id: &VideoId) -> CoreResult<Video> {
-        self.videos
-            .iter()
-            .find(|v| &v.id == id)
-            .cloned()
-            .ok_or_else(|| CoreError::NotFound(id.clone()))
+        self.videos.iter().find(|v| &v.id == id).cloned().ok_or_else(|| CoreError::NotFound(id.clone()))
     }
 
     async fn start_upload(&self, req: &UploadRequest) -> CoreResult<String> {
@@ -231,10 +255,14 @@ impl StudioDriver for MockDriver {
         let left = st.polls_left.get_mut(id).ok_or_else(|| CoreError::NotFound(id.clone()))?;
         if *left > 0 {
             *left -= 1;
-            return Ok(ProcessingInfo { status: "VIDEO_STATUS_UPLOADED".into(), ..Default::default() });
+            return Ok(ProcessingInfo {
+                status: "VIDEO_STATUS_UPLOADED".into(),
+                processing_in_progress: true,
+                ..Default::default()
+            });
         }
         let status = st.final_status.get(id).cloned().unwrap_or_else(|| "VIDEO_STATUS_PROCESSED".into());
-        Ok(ProcessingInfo { status, draft_status: Some("DRAFT_STATUS_NONE".into()), failure_reason: None })
+        Ok(ProcessingInfo { status, ..ProcessingInfo::processed(60.0) })
     }
 }
 
