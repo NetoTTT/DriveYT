@@ -19,7 +19,8 @@ use driveyt_core::{BackendMode, ConnectionStatus, Settings};
 use driveyt_studio::{ChromeLaunch, find_chrome};
 
 use crate::{
-    ConnectionInfo, FolderItem, JobItem, MainWindow, SettingsData, VideoDetails, VideoItem,
+    ConnectionInfo, CrumbItem, FolderItem, JobItem, MainWindow, SettingsData, VideoDetails,
+    VideoItem,
 };
 
 pub struct AppInfo {
@@ -109,6 +110,7 @@ struct UiState {
     playlist_ids: Vec<String>,
     thumb_tried: HashSet<String>,
     drag_ids: Vec<String>,
+    drag_folder: Option<i64>,
     dropped_files: Vec<PathBuf>,
 }
 
@@ -235,6 +237,7 @@ impl Ctx {
             let items = tree
                 .into_iter()
                 .map(|n| FolderItem {
+                    label: vm::folder_label(&n.name, n.video_count, n.total_count).into(),
                     id: n.id as i32,
                     name: n.name.into(),
                     depth: n.depth as i32,
@@ -244,6 +247,28 @@ impl Ctx {
             w.set_folders(model(items));
         }
         self.sync_linked();
+        self.load_nav();
+    }
+
+    fn load_nav(&self) {
+        let Some(w) = self.ui() else { return };
+        if let Some(n) = self.report(self.service.unfiled_count()) {
+            w.set_unfiled_count(n as i32);
+        }
+        let current = self.state.borrow().request.filter.folder_id;
+        let crumbs = match current {
+            Some(f) => self.service.folder_breadcrumb(f).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        w.set_breadcrumb(model(
+            crumbs
+                .into_iter()
+                .map(|(id, name)| CrumbItem {
+                    id: id as i32,
+                    name: name.into(),
+                })
+                .collect(),
+        ));
     }
 
     fn sync_linked(&self) {
@@ -477,6 +502,7 @@ impl Ctx {
         match ev {
             ServiceEvent::VideosChanged => {
                 self.prune_selection();
+                self.load_nav();
                 self.load_videos();
             }
             ServiceEvent::FoldersChanged => {
@@ -616,13 +642,16 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
         with_ctx(|c| {
             {
                 let mut s = c.state.borrow_mut();
-                s.request.filter.folder_id = (id >= 0).then_some(id as i64);
+                let (folder, unfiled) = vm::folder_scope(id);
+                s.request.filter.folder_id = folder;
+                s.request.filter.unfiled = unfiled;
                 s.request.page = 0;
             }
             if let Some(w) = c.ui() {
                 w.set_selected_folder(id);
             }
             c.sync_linked();
+            c.load_nav();
             c.load_videos();
         })
     });
@@ -652,6 +681,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
                             c.state.borrow_mut().request.filter.folder_id = None;
                             w.set_selected_folder(-1);
                             c.sync_linked();
+                            c.load_nav();
                             c.load_videos();
                         });
                     }
@@ -873,10 +903,25 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
         with_ctx(|c| {
             let mut s = c.state.borrow_mut();
             s.drag_ids = vm::drag_ids_for(&s.checked, id.as_str());
+            s.drag_folder = None;
+        })
+    });
+    window.on_drag_folder(|id| {
+        with_ctx(|c| {
+            let mut s = c.state.borrow_mut();
+            s.drag_folder = Some(id as i64);
+            s.drag_ids.clear();
         })
     });
     window.on_drop_on_folder(|folder, copy| {
         with_ctx(|c| {
+            let dragged = c.state.borrow_mut().drag_folder.take();
+            if let Some(dragged) = dragged {
+                if let Some(parent) = vm::folder_drop_parent(dragged, folder) {
+                    c.report(c.service.move_folder(dragged, parent));
+                }
+                return;
+            }
             let (ids, from) = {
                 let mut s = c.state.borrow_mut();
                 (std::mem::take(&mut s.drag_ids), s.request.filter.folder_id)

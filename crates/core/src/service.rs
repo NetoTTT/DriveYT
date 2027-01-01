@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::driver::{PlaylistInfo, StudioDriver, VideoMetadata};
 use crate::error::{CoreError, CoreResult};
-use crate::folders::{FolderNode, flatten_tree, subtree_ids};
+use crate::folders::{FolderNode, apply_counts, breadcrumb, flatten_tree, subtree_ids};
 use crate::media::{MediaProbe, Mp4Probe};
 use crate::models::{
     FolderId, JobId, NewUploadJob, ProfileId, Timestamp, UploadJob, UploadState, Video, VideoId,
@@ -42,6 +42,8 @@ pub struct VideoFilter {
     pub search: Option<String>,
     pub visibility: Option<Visibility>,
     pub folder_id: Option<FolderId>,
+    /// Only videos that belong to no folder; ignored when `folder_id` is set.
+    pub unfiled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,6 +534,7 @@ impl AppService {
             search: req.filter.search.clone().filter(|s| !s.trim().is_empty()),
             visibility: req.filter.visibility,
             folder_id: req.filter.folder_id,
+            unfiled: req.filter.unfiled && req.filter.folder_id.is_none(),
             sort: req.sort,
             limit: page_size,
             offset: 0,
@@ -666,7 +669,28 @@ impl AppService {
     // Folders
 
     pub fn folder_tree(&self) -> CoreResult<Vec<FolderNode>> {
-        self.with_store(|s| Ok(flatten_tree(&s.list_folders(self.profile)?)))
+        self.with_store(|s| {
+            let mut nodes = flatten_tree(&s.list_folders(self.profile)?);
+            apply_counts(&mut nodes, &s.folder_memberships(self.profile)?);
+            Ok(nodes)
+        })
+    }
+
+    /// Videos in the cache that belong to no folder.
+    pub fn unfiled_count(&self) -> CoreResult<u64> {
+        let q = VideoQuery {
+            unfiled: true,
+            ..Default::default()
+        };
+        self.with_store(|s| s.count_videos(self.profile, &q))
+    }
+
+    /// Root-first (id, name) path to `id`.
+    pub fn folder_breadcrumb(&self, id: FolderId) -> CoreResult<Vec<(FolderId, String)>> {
+        self.with_store(|s| {
+            self.own_folder(s, id)?;
+            Ok(breadcrumb(&s.list_folders(self.profile)?, id))
+        })
     }
 
     fn own_folder(&self, s: &Store, id: FolderId) -> CoreResult<()> {
@@ -1501,6 +1525,52 @@ mod tests {
             3
         );
         assert!(env.svc.rename_folder(other, "x").is_err());
+    }
+
+    #[test]
+    fn folder_counts_unfiled_view_and_breadcrumb() {
+        let env = env_with(sample(), "counts");
+        block(env.svc.refresh_videos()).unwrap();
+        let trips = env.svc.create_folder(None, "Trips").unwrap();
+        let y = env.svc.create_folder(Some(trips), "2026").unwrap();
+        let z = env.svc.create_folder(Some(y), "June").unwrap();
+        block(env.svc.add_videos_to_folder(trips, &["a".into()])).unwrap();
+        block(env.svc.add_videos_to_folder(z, &["a".into(), "b".into()])).unwrap();
+
+        let tree = env.svc.folder_tree().unwrap();
+        let counts: Vec<_> = tree
+            .iter()
+            .map(|n| (n.name.as_str(), n.video_count, n.total_count))
+            .collect();
+        assert_eq!(counts, [("Trips", 1, 2), ("2026", 0, 2), ("June", 2, 2)]);
+
+        let unfiled = VideoListRequest {
+            filter: VideoFilter {
+                unfiled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let page = env.svc.cached_videos(&unfiled).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.rows[0].id.as_str(), "c");
+        assert_eq!(env.svc.unfiled_count().unwrap(), 1);
+
+        let names: Vec<_> = env
+            .svc
+            .folder_breadcrumb(z)
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(names, ["Trips", "2026", "June"]);
+
+        env.svc.move_folder(z, None).unwrap();
+        assert!(env.svc.move_folder(trips, Some(y)).is_err());
+        let tree = env.svc.folder_tree().unwrap();
+        let trips_row = tree.iter().find(|n| n.id == trips).unwrap();
+        assert_eq!((trips_row.video_count, trips_row.total_count), (1, 1));
+        assert_eq!(env.svc.folder_breadcrumb(z).unwrap().len(), 1);
     }
 
     #[test]

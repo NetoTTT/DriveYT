@@ -51,6 +51,38 @@ pub fn folder_at(folder_ids: &[i64], index: i32) -> Option<i64> {
         .and_then(|i| folder_ids.get(i).copied())
 }
 
+/// Sidebar id for the "All videos" row.
+pub const ALL_VIDEOS_ID: i32 = -1;
+/// Sidebar id for the "Unfiled" virtual row.
+pub const UNFILED_ID: i32 = -2;
+
+/// Maps a sidebar selection id to `(folder_id, unfiled)` filter values.
+pub fn folder_scope(id: i32) -> (Option<i64>, bool) {
+    match id {
+        UNFILED_ID => (None, true),
+        i if i >= 0 => (Some(i as i64), false),
+        _ => (None, false),
+    }
+}
+
+/// New parent for a folder dropped on a sidebar row: a folder, "All videos" (root), or nothing.
+pub fn folder_drop_parent(dragged: i64, target: i32) -> Option<Option<i64>> {
+    match target {
+        ALL_VIDEOS_ID => Some(None),
+        t if t >= 0 && t as i64 != dragged => Some(Some(t as i64)),
+        _ => None,
+    }
+}
+
+/// Folder label with direct and recursive video counts.
+pub fn folder_label(name: &str, direct: u64, total: u64) -> String {
+    if direct == total {
+        format!("{name} ({direct})")
+    } else {
+        format!("{name} ({direct}/{total})")
+    }
+}
+
 /// Job folder combo: index 0 is "(no folder)", index n maps to `folder_ids[n - 1]`.
 pub fn job_folder_at(folder_ids: &[i64], index: i32) -> Option<i64> {
     folder_at(folder_ids, index - 1)
@@ -252,5 +284,18 @@ mod tests {
         assert_eq!(date_text(None), "");
         assert_eq!(date_text(Some(0)), "1970-01-01");
         assert_eq!(date_text(Some(951_782_400)), "2000-02-29");
+    }
+
+    #[test]
+    fn sidebar_scope_and_folder_drop_rules() {
+        assert_eq!(folder_scope(-1), (None, false));
+        assert_eq!(folder_scope(-2), (None, true));
+        assert_eq!(folder_scope(7), (Some(7), false));
+        assert_eq!(folder_drop_parent(3, -1), Some(None));
+        assert_eq!(folder_drop_parent(3, 5), Some(Some(5)));
+        assert_eq!(folder_drop_parent(3, 3), None);
+        assert_eq!(folder_drop_parent(3, -2), None);
+        assert_eq!(folder_label("A", 2, 2), "A (2)");
+        assert_eq!(folder_label("A", 0, 3), "A (0/3)");
     }
 }

@@ -11,6 +11,8 @@ pub struct FolderNode {
     pub path: String,
     pub has_children: bool,
     pub playlist_id: Option<String>,
+    pub video_count: u64,
+    pub total_count: u64,
 }
 
 /// Flattens folders into depth-first order with siblings sorted by name (case-insensitive).
@@ -56,6 +58,8 @@ fn walk(
             path: path.clone(),
             has_children: children.contains_key(&Some(f.id)),
             playlist_id: f.playlist_id.clone(),
+            video_count: 0,
+            total_count: 0,
         });
         walk(children, Some(f.id), depth + 1, &path, out);
     }
@@ -75,6 +79,51 @@ pub fn subtree_ids(folders: &[Folder], root: FolderId) -> Vec<FolderId> {
         );
         i += 1;
     }
+    out
+}
+
+/// Fills `video_count` (direct members) and `total_count` (distinct videos in the subtree).
+pub fn apply_counts(nodes: &mut [FolderNode], memberships: &[(FolderId, String)]) {
+    use std::collections::HashSet;
+    let mut direct: HashMap<FolderId, HashSet<&str>> = HashMap::new();
+    for (f, v) in memberships {
+        direct.entry(*f).or_default().insert(v.as_str());
+    }
+    let parents: HashMap<FolderId, Option<FolderId>> =
+        nodes.iter().map(|n| (n.id, n.parent)).collect();
+    let mut total: HashMap<FolderId, HashSet<&str>> = HashMap::new();
+    for (f, vids) in &direct {
+        let mut cursor = Some(*f);
+        let mut guard = 0;
+        while let Some(c) = cursor {
+            total.entry(c).or_default().extend(vids.iter().copied());
+            cursor = parents.get(&c).copied().flatten();
+            guard += 1;
+            if guard > parents.len() {
+                break;
+            }
+        }
+    }
+    for n in nodes {
+        n.video_count = direct.get(&n.id).map_or(0, |s| s.len() as u64);
+        n.total_count = total.get(&n.id).map_or(0, |s| s.len() as u64);
+    }
+}
+
+/// Root-first chain of (id, name) from the top level down to `id`; empty if unknown.
+pub fn breadcrumb(folders: &[Folder], id: FolderId) -> Vec<(FolderId, String)> {
+    let by_id: HashMap<FolderId, &Folder> = folders.iter().map(|f| (f.id, f)).collect();
+    let mut out = Vec::new();
+    let mut cursor = Some(id);
+    while let Some(c) = cursor {
+        let Some(f) = by_id.get(&c) else { break };
+        if out.len() > folders.len() {
+            break;
+        }
+        out.push((f.id, f.name.clone()));
+        cursor = f.parent;
+    }
+    out.reverse();
     out
 }
 

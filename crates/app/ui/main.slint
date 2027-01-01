@@ -4,9 +4,9 @@ import { UploadQueue } from "pages/upload_queue.slint";
 import { DetailsEditor } from "pages/details.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { Button } from "std-widgets.slint";
-import { FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo } from "types.slint";
+import { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo } from "types.slint";
 
-export { FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo }
+export { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo }
 
 export component MainWindow inherits Window {
     title: "DriveYT";
@@ -14,6 +14,8 @@ export component MainWindow inherits Window {
     preferred-height: 760px;
 
     in property <[FolderItem]> folders;
+    in property <[CrumbItem]> breadcrumb;
+    in property <int> unfiled-count;
     in property <int> selected-folder: -1;
     in property <bool> selected-folder-linked;
     in property <[VideoItem]> videos;
@@ -46,6 +48,7 @@ export component MainWindow inherits Window {
     out property <bool> upload-title-from-filename <=> queue.title-from-filename;
     callback drag-video <=> list.drag-video;
     callback drop-on-folder <=> sidebar.drop-on-folder;
+    callback drag-folder <=> sidebar.drag-folder;
 
     callback save-settings(SettingsData);
     callback check-connection();
@@ -108,6 +111,9 @@ export component MainWindow inherits Window {
             sidebar := Sidebar {
                 width: 220px;
                 folders: root.folders;
+                breadcrumb: root.breadcrumb;
+                unfiled-count: root.unfiled-count;
+                drag-data: root.drag-data;
                 selected-folder: root.selected-folder;
                 selected-linked: root.selected-folder-linked;
                 playlist-names: root.playlist-names;

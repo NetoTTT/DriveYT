@@ -1,6 +1,6 @@
 import { Button, CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
 import { Panel } from "../components/panel.slint";
-import { FolderItem } from "../types.slint";
+import { CrumbItem, FolderItem } from "../types.slint";
 
 export component Sidebar inherits Panel {
     title: "Folders";
@@ -19,12 +19,52 @@ export component Sidebar inherits Panel {
     in property <bool> selected-linked;
     in property <bool> drag-enabled: true;
     callback drop-on-folder(int, bool);
+    callback drag-folder(int);
+    in property <[CrumbItem]> breadcrumb;
+    in property <int> unfiled-count;
+    in property <data-transfer> drag-data;
+
+    HorizontalLayout {
+        spacing: 2px;
+        height: 20px;
+        Text {
+            text: "Root";
+            color: #3060c0;
+            vertical-alignment: center;
+            TouchArea { clicked => { root.select-folder(-1); } }
+        }
+        for c in root.breadcrumb: HorizontalLayout {
+            spacing: 2px;
+            Text { text: ">"; vertical-alignment: center; }
+            Text {
+                text: c.name;
+                color: #3060c0;
+                vertical-alignment: center;
+                TouchArea { clicked => { root.select-folder(c.id); } }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
 
     Rectangle {
         height: 26px;
-        background: root.selected-folder == -1 ? #dde8ff : transparent;
+        background: all-drop.has-drag ? #cfe3c8 : root.selected-folder == -1 ? #dde8ff : transparent;
+        all-drop := DropArea {
+            enabled: root.drag-enabled;
+            can-drop(e) => { return e.proposed-action; }
+            dropped(e) => {
+                root.drop-on-folder(-1, e.proposed-action == DragAction.copy);
+                return e.proposed-action;
+            }
+        }
         Text { x: 6px; text: "All videos"; vertical-alignment: center; }
         TouchArea { clicked => { root.select-folder(-1); } }
+    }
+    Rectangle {
+        height: 26px;
+        background: root.selected-folder == -2 ? #dde8ff : transparent;
+        Text { x: 6px; text: "Unfiled (" + root.unfiled-count + ")"; vertical-alignment: center; }
+        TouchArea { clicked => { root.select-folder(-2); } }
     }
     ListView {
         vertical-stretch: 1;
@@ -39,8 +79,14 @@ export component Sidebar inherits Panel {
                     return e.proposed-action;
                 }
             }
-            Text { x: 6px + f.depth * 14px; text: f.linked ? f.name + "  [PL]" : f.name; vertical-alignment: center; }
-            TouchArea { clicked => { root.select-folder(f.id); } }
+            DragArea {
+                data: root.drag-data;
+                allow-move: true;
+                enabled: root.drag-enabled;
+                changed dragging => { if self.dragging { root.drag-folder(f.id); } }
+                TouchArea { clicked => { root.select-folder(f.id); } }
+                Text { x: 6px + f.depth * 14px; text: f.linked ? f.label + "  [PL]" : f.label; vertical-alignment: center; }
+            }
         }
     }
     name-edit := LineEdit { placeholder-text: "Folder name"; }

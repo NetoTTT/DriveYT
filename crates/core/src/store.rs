@@ -133,6 +133,7 @@ pub struct VideoQuery {
     pub search: Option<String>,
     pub visibility: Option<Visibility>,
     pub folder_id: Option<FolderId>,
+    pub unfiled: bool,
     pub sort: VideoSort,
     pub limit: u32,
     pub offset: u32,
@@ -395,6 +396,18 @@ impl Store {
         Ok(())
     }
 
+    /// Every (folder, video) membership pair of the profile.
+    pub fn folder_memberships(&self, profile: ProfileId) -> CoreResult<Vec<(FolderId, VideoId)>> {
+        let mut st = self.conn.prepare(
+            "SELECT fv.folder_id, fv.video_id FROM folder_videos fv JOIN folders f ON f.id = fv.folder_id
+             WHERE f.profile_id = ?1",
+        )?;
+        let rows = st
+            .query_map([profile], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn move_folder(&self, id: FolderId, new_parent: Option<FolderId>) -> CoreResult<()> {
         let folder = self.get_folder(id)?;
         let profile = self.folder_profile(id)?;
@@ -625,6 +638,9 @@ impl Store {
                 " AND v.id IN (SELECT video_id FROM folder_videos WHERE folder_id = ?{})",
                 args.len() + 1
             );
+        }
+        if q.unfiled {
+            sql += " AND v.id NOT IN (SELECT fv.video_id FROM folder_videos fv JOIN folders f ON f.id = fv.folder_id WHERE f.profile_id = ?1)";
         }
         (sql, args)
     }
