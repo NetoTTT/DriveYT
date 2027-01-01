@@ -82,6 +82,13 @@ ALTER TABLE upload_jobs ADD COLUMN resume_state TEXT;
 ALTER TABLE folders ADD COLUMN auto_delete_local INTEGER;
 ALTER TABLE upload_jobs ADD COLUMN verified_at INTEGER;
 "#,
+    r#"
+CREATE TABLE playlist_mirror (
+    folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    video_id TEXT NOT NULL,
+    PRIMARY KEY (folder_id, video_id)
+);
+"#,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -442,6 +449,32 @@ impl Store {
             .collect::<Result<_, _>>()?)
     }
 
+    /// Videos already pushed to the folder's linked playlist.
+    pub fn mirrored_video_ids(&self, folder: FolderId) -> CoreResult<Vec<VideoId>> {
+        let mut st = self.conn.prepare(
+            "SELECT video_id FROM playlist_mirror WHERE folder_id = ?1 ORDER BY video_id",
+        )?;
+        Ok(st
+            .query_map([folder], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_mirrored(&self, folder: FolderId, video: &str, mirrored: bool) -> CoreResult<()> {
+        let sql = if mirrored {
+            "INSERT OR IGNORE INTO playlist_mirror (folder_id, video_id) VALUES (?1, ?2)"
+        } else {
+            "DELETE FROM playlist_mirror WHERE folder_id = ?1 AND video_id = ?2"
+        };
+        self.conn.execute(sql, params![folder, video])?;
+        Ok(())
+    }
+
+    pub fn clear_mirrored(&self, folder: FolderId) -> CoreResult<()> {
+        self.conn
+            .execute("DELETE FROM playlist_mirror WHERE folder_id = ?1", [folder])?;
+        Ok(())
+    }
+
     pub fn folders_of_video(&self, profile: ProfileId, video: &str) -> CoreResult<Vec<FolderId>> {
         let mut st = self.conn.prepare(
             "SELECT fv.folder_id FROM folder_videos fv JOIN folders f ON f.id = fv.folder_id
@@ -580,6 +613,11 @@ impl Store {
 
     pub fn delete_video(&self, profile: ProfileId, id: &str) -> CoreResult<()> {
         let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM playlist_mirror WHERE video_id = ?2 AND folder_id IN
+             (SELECT id FROM folders WHERE profile_id = ?1)",
+            params![profile, id],
+        )?;
         tx.execute(
             "DELETE FROM folder_videos WHERE video_id = ?2 AND folder_id IN
              (SELECT id FROM folders WHERE profile_id = ?1)",

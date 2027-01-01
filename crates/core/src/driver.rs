@@ -13,6 +13,20 @@ pub struct VideoPage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistInfo {
+    pub id: String,
+    pub title: String,
+    pub visibility: Visibility,
+    pub video_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaylistPage {
+    pub playlists: Vec<PlaylistInfo>,
+    pub next_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadRequest {
     pub path: String,
     pub file_size: u64,
@@ -78,6 +92,21 @@ pub trait StudioDriver: Send + Sync {
     ) -> CoreResult<UploadProgress>;
     async fn set_metadata(&self, id: &VideoId, meta: &VideoMetadata) -> CoreResult<()>;
     async fn processing_status(&self, id: &VideoId) -> CoreResult<ProcessingInfo>;
+
+    async fn delete_video(&self, id: &VideoId) -> CoreResult<()>;
+    async fn list_playlists(&self, page_token: Option<String>) -> CoreResult<PlaylistPage>;
+    async fn create_playlist(
+        &self,
+        title: &str,
+        visibility: Visibility,
+        video_ids: &[VideoId],
+    ) -> CoreResult<String>;
+    async fn add_to_playlist(&self, playlist_id: &str, video_ids: &[VideoId]) -> CoreResult<()>;
+    async fn remove_from_playlist(
+        &self,
+        playlist_id: &str,
+        video_ids: &[VideoId],
+    ) -> CoreResult<()>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,6 +116,11 @@ pub enum MockOp {
     Chunk,
     Metadata,
     Status,
+    Delete,
+    ListPlaylists,
+    CreatePlaylist,
+    AddToPlaylist,
+    RemoveFromPlaylist,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +160,8 @@ struct MockState {
     final_status: HashMap<VideoId, String>,
     calls: Vec<MockOp>,
     next_id: u64,
+    deleted: Vec<VideoId>,
+    playlists: Vec<(PlaylistInfo, Vec<VideoId>)>,
 }
 
 #[derive(Debug)]
@@ -194,6 +230,32 @@ impl MockDriver {
             .iter()
             .filter(|c| **c == op)
             .count()
+    }
+
+    pub fn deleted_videos(&self) -> Vec<VideoId> {
+        self.state.lock().unwrap().deleted.clone()
+    }
+
+    pub fn seed_playlist(&self, id: &str, title: &str, videos: &[&str]) {
+        self.state.lock().unwrap().playlists.push((
+            PlaylistInfo {
+                id: id.into(),
+                title: title.into(),
+                visibility: Visibility::Private,
+                video_count: Some(videos.len() as u64),
+            },
+            videos.iter().map(|v| v.to_string()).collect(),
+        ));
+    }
+
+    pub fn playlist_videos(&self, id: &str) -> Option<Vec<VideoId>> {
+        self.state
+            .lock()
+            .unwrap()
+            .playlists
+            .iter()
+            .find(|(p, _)| p.id == id)
+            .map(|(_, v)| v.clone())
     }
 
     pub fn session_count(&self) -> usize {
@@ -331,6 +393,74 @@ impl StudioDriver for MockDriver {
             status,
             ..ProcessingInfo::processed(60.0)
         })
+    }
+
+    async fn delete_video(&self, id: &VideoId) -> CoreResult<()> {
+        let mut st = self.enter(MockOp::Delete)?;
+        let known = self.videos.iter().any(|v| &v.id == id) || st.polls_left.contains_key(id);
+        if !known || st.deleted.contains(id) {
+            return Err(CoreError::NotFound(id.clone()));
+        }
+        st.deleted.push(id.clone());
+        st.polls_left.remove(id);
+        Ok(())
+    }
+
+    async fn list_playlists(&self, _page_token: Option<String>) -> CoreResult<PlaylistPage> {
+        let st = self.enter(MockOp::ListPlaylists)?;
+        Ok(PlaylistPage {
+            playlists: st.playlists.iter().map(|(p, _)| p.clone()).collect(),
+            next_token: None,
+        })
+    }
+
+    async fn create_playlist(
+        &self,
+        title: &str,
+        visibility: Visibility,
+        video_ids: &[VideoId],
+    ) -> CoreResult<String> {
+        let mut st = self.enter(MockOp::CreatePlaylist)?;
+        st.next_id += 1;
+        let id = format!("PL{}", st.next_id);
+        st.playlists.push((
+            PlaylistInfo {
+                id: id.clone(),
+                title: title.into(),
+                visibility,
+                video_count: Some(video_ids.len() as u64),
+            },
+            video_ids.to_vec(),
+        ));
+        Ok(id)
+    }
+
+    async fn add_to_playlist(&self, playlist_id: &str, video_ids: &[VideoId]) -> CoreResult<()> {
+        let mut st = self.enter(MockOp::AddToPlaylist)?;
+        let (p, vids) = st
+            .playlists
+            .iter_mut()
+            .find(|(p, _)| p.id == playlist_id)
+            .ok_or_else(|| CoreError::NotFound(playlist_id.into()))?;
+        vids.extend(video_ids.iter().cloned());
+        p.video_count = Some(vids.len() as u64);
+        Ok(())
+    }
+
+    async fn remove_from_playlist(
+        &self,
+        playlist_id: &str,
+        video_ids: &[VideoId],
+    ) -> CoreResult<()> {
+        let mut st = self.enter(MockOp::RemoveFromPlaylist)?;
+        let (p, vids) = st
+            .playlists
+            .iter_mut()
+            .find(|(p, _)| p.id == playlist_id)
+            .ok_or_else(|| CoreError::NotFound(playlist_id.into()))?;
+        vids.retain(|v| !video_ids.contains(v));
+        p.video_count = Some(vids.len() as u64);
+        Ok(())
     }
 }
 

@@ -11,6 +11,9 @@ export component Sidebar inherits Panel {
     callback rename-folder(int, string);
     callback delete-folder(int);
     callback add-selected-to-folder(int);
+    callback toggle-playlist(int);
+    callback resync-playlists();
+    in property <bool> selected-linked;
 
     Rectangle {
         height: 26px;
@@ -23,7 +26,7 @@ export component Sidebar inherits Panel {
         for f in root.folders: Rectangle {
             height: 26px;
             background: root.selected-folder == f.id ? #dde8ff : transparent;
-            Text { x: 6px + f.depth * 14px; text: f.name; vertical-alignment: center; }
+            Text { x: 6px + f.depth * 14px; text: f.linked ? f.name + "  [PL]" : f.name; vertical-alignment: center; }
             TouchArea { clicked => { root.select-folder(f.id); } }
         }
     }
@@ -49,5 +52,14 @@ export component Sidebar inherits Panel {
         text: "Add selected video here";
         enabled: root.selected-folder >= 0;
         clicked => { root.add-selected-to-folder(root.selected-folder); }
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        Button {
+            text: root.selected-linked ? "Unlink playlist" : "Link playlist";
+            enabled: root.selected-folder >= 0;
+            clicked => { root.toggle-playlist(root.selected-folder); }
+        }
+        Button { text: "Resync"; clicked => { root.resync-playlists(); } }
     }
 }

@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use driveyt_core::driver::VideoMetadata;
 use driveyt_core::models::{UploadState, Visibility};
-use driveyt_core::{AppService, EnqueueOptions, ServiceEvent, VideoListRequest, VideoSort};
+use driveyt_core::{
+    AppService, CoreResult, EnqueueOptions, PlaylistLink, ServiceEvent, VideoListRequest, VideoSort,
+};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tokio::runtime::Handle;
 
@@ -29,6 +31,7 @@ const SORTS: [VideoSort; 5] = [
 struct UiState {
     request: VideoListRequest,
     selected: Option<String>,
+    linked: Vec<i64>,
 }
 
 fn visibility_at(i: i32) -> Visibility {
@@ -89,16 +92,51 @@ impl Ctx {
     fn load_folders(&self) {
         let Some(w) = self.ui() else { return };
         if let Some(tree) = self.report(self.service.folder_tree()) {
+            self.state.borrow_mut().linked = tree
+                .iter()
+                .filter(|n| n.playlist_id.is_some())
+                .map(|n| n.id)
+                .collect();
             let items = tree
                 .into_iter()
                 .map(|n| FolderItem {
                     id: n.id as i32,
                     name: n.name.into(),
                     depth: n.depth as i32,
+                    linked: n.playlist_id.is_some(),
                 })
                 .collect();
             w.set_folders(model(items));
         }
+        self.sync_linked();
+    }
+
+    fn sync_linked(&self) {
+        let Some(w) = self.ui() else { return };
+        let s = self.state.borrow();
+        let linked = s
+            .request
+            .filter
+            .folder_id
+            .is_some_and(|f| s.linked.contains(&f));
+        w.set_selected_folder_linked(linked);
+    }
+
+    fn spawn<T, F>(&self, fut: F, ok: impl FnOnce(T) -> String + Send + 'static)
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = CoreResult<T>> + Send + 'static,
+    {
+        let weak = self.window.clone();
+        self.rt.spawn(async move {
+            let r = fut.await;
+            let _ = weak.upgrade_in_event_loop(move |w| {
+                w.set_status_text(match r {
+                    Ok(v) => ok(v).into(),
+                    Err(e) => format!("Error: {e}").into(),
+                });
+            });
+        });
     }
 
     fn load_videos(&self) {
@@ -265,6 +303,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, label: St
             if let Some(w) = c.ui() {
                 w.set_selected_folder(id);
             }
+            c.sync_linked();
             c.load_videos();
         })
     });
@@ -294,7 +333,11 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, label: St
         with_ctx(|c| {
             let sel = c.state.borrow().selected.clone();
             if let Some(v) = sel {
-                c.report(c.service.add_videos_to_folder(id as i64, &[v]));
+                let svc = c.service.clone();
+                c.spawn(
+                    async move { svc.add_videos_to_folder(id as i64, &[v]).await },
+                    |_| "Added to folder".into(),
+                );
             }
         })
     });
@@ -303,10 +346,60 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, label: St
             let folder = c.state.borrow().request.filter.folder_id;
             match folder {
                 Some(f) => {
-                    c.report(c.service.remove_videos_from_folder(f, &[vid.to_string()]));
+                    let svc = c.service.clone();
+                    let vid = vid.to_string();
+                    c.spawn(
+                        async move { svc.remove_videos_from_folder(f, &[vid]).await },
+                        |_| "Removed from folder".into(),
+                    );
                 }
                 None => c.status("Select a folder first"),
             }
+        })
+    });
+    window.on_toggle_playlist(|id| {
+        with_ctx(|c| {
+            let folder = id as i64;
+            if c.state.borrow().linked.contains(&folder) {
+                c.report(c.service.unlink_folder_playlist(folder));
+                return;
+            }
+            let Some(name) = c
+                .service
+                .folder_tree()
+                .ok()
+                .and_then(|t| t.into_iter().find(|n| n.id == folder))
+                .map(|n| n.name)
+            else {
+                return;
+            };
+            let svc = c.service.clone();
+            let link = PlaylistLink::New {
+                title: name,
+                visibility: Visibility::Private,
+            };
+            c.spawn(
+                async move { svc.link_folder_playlist(folder, link).await },
+                |pl| format!("Linked to playlist {pl}"),
+            );
+        })
+    });
+    window.on_resync_playlists(|| {
+        with_ctx(|c| {
+            let svc = c.service.clone();
+            c.spawn(async move { svc.resync_all_playlists().await }, |r| {
+                format!("Playlists synced: +{} -{}", r.added, r.removed)
+            });
+        })
+    });
+    window.on_delete_video(|id| {
+        with_ctx(|c| {
+            let svc = c.service.clone();
+            let id = id.to_string();
+            c.state.borrow_mut().selected = None;
+            c.spawn(async move { svc.delete_videos(&[id], true).await }, |n| {
+                format!("Deleted {n} video(s) from channel")
+            });
         })
     });
     window.on_select_video(|id| {

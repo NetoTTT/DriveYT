@@ -13,6 +13,7 @@ export component MainWindow inherits Window {
 
     in property <[FolderItem]> folders;
     in property <int> selected-folder: -1;
+    in property <bool> selected-folder-linked;
     in property <[VideoItem]> videos;
     in property <string> selected-video;
     in property <int> page;
@@ -30,6 +31,9 @@ export component MainWindow inherits Window {
     callback rename-folder <=> sidebar.rename-folder;
     callback delete-folder <=> sidebar.delete-folder;
     callback add-selected-to-folder <=> sidebar.add-selected-to-folder;
+    callback toggle-playlist <=> sidebar.toggle-playlist;
+    callback resync-playlists <=> sidebar.resync-playlists;
+    callback delete-video <=> editor.delete-video;
     callback select-video <=> list.select-video;
     callback query-changed <=> list.query-changed;
     callback page-requested <=> list.page-requested;
@@ -52,6 +56,7 @@ export component MainWindow inherits Window {
                 width: 220px;
                 folders: root.folders;
                 selected-folder: root.selected-folder;
+                selected-linked: root.selected-folder-linked;
             }
             list := VideoList {
                 horizontal-stretch: 1;

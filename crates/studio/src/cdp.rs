@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use base64::Engine;
 use chromiumoxide::{Browser, Page};
 use driveyt_core::driver::{
-    ProcessingInfo, StudioDriver, UploadProgress, UploadRequest, VideoMetadata, VideoPage,
+    PlaylistPage, ProcessingInfo, StudioDriver, UploadProgress, UploadRequest, VideoMetadata,
+    VideoPage,
 };
 use driveyt_core::models::{Video, VideoId, Visibility};
 use driveyt_core::{CoreError, CoreResult};
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Mutex;
 
-use crate::payloads::{self, ListQuery, PlaylistPage};
+use crate::payloads::{self, ListQuery};
 
 pub const DEFAULT_DEBUG_URL: &str = "http://127.0.0.1:9222";
 pub const STUDIO_URL: &str = "https://studio.youtube.com/";
@@ -387,6 +388,39 @@ impl StudioDriver for CdpStudioDriver {
     async fn processing_status(&self, id: &VideoId) -> CoreResult<ProcessingInfo> {
         Ok(self.raw_video(id).await?.processing_info())
     }
+
+    async fn delete_video(&self, id: &VideoId) -> CoreResult<()> {
+        CdpStudioDriver::delete_video(self, id).await
+    }
+
+    async fn list_playlists(&self, page_token: Option<String>) -> CoreResult<PlaylistPage> {
+        CdpStudioDriver::list_playlists(self, page_token.as_deref()).await
+    }
+
+    async fn create_playlist(
+        &self,
+        title: &str,
+        visibility: Visibility,
+        video_ids: &[VideoId],
+    ) -> CoreResult<String> {
+        CdpStudioDriver::create_playlist(self, title, visibility, &str_refs(video_ids)).await
+    }
+
+    async fn add_to_playlist(&self, playlist_id: &str, video_ids: &[VideoId]) -> CoreResult<()> {
+        CdpStudioDriver::add_to_playlist(self, playlist_id, &str_refs(video_ids)).await
+    }
+
+    async fn remove_from_playlist(
+        &self,
+        playlist_id: &str,
+        video_ids: &[VideoId],
+    ) -> CoreResult<()> {
+        CdpStudioDriver::remove_from_playlist(self, playlist_id, &str_refs(video_ids)).await
+    }
+}
+
+fn str_refs(ids: &[VideoId]) -> Vec<&str> {
+    ids.iter().map(String::as_str).collect()
 }
 
 #[cfg(test)]

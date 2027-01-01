@@ -16,8 +16,8 @@ pub use folders::FolderNode;
 pub use queue::{QueueConfig, UploadQueue};
 pub use rate_limit::{ActionClass, BucketSpec, Denied, RateLimiter, RateLimits};
 pub use service::{
-    AppService, EnqueueOptions, EnqueueReport, JobRow, QueueSnapshot, ServiceEvent, VideoFilter,
-    VideoListPage, VideoListRequest, VideoRow,
+    AppService, EnqueueOptions, EnqueueReport, JobRow, MirrorReport, PlaylistLink, QueueSnapshot,
+    ServiceEvent, VideoFilter, VideoListPage, VideoListRequest, VideoRow,
 };
 pub use store::Store;
 pub use store::{VideoQuery, VideoSort};

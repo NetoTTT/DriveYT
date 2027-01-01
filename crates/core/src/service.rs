@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use crate::driver::{StudioDriver, VideoMetadata};
+use crate::driver::{PlaylistInfo, StudioDriver, VideoMetadata};
 use crate::error::{CoreError, CoreResult};
 use crate::folders::{FolderNode, flatten_tree, subtree_ids};
 use crate::models::{
@@ -86,6 +86,21 @@ pub struct EnqueueOptions {
     pub description: String,
     pub delete_local_after: bool,
     pub recursive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaylistLink {
+    Existing(String),
+    New {
+        title: String,
+        visibility: Visibility,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MirrorReport {
+    pub added: usize,
+    pub removed: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -469,15 +484,20 @@ impl AppService {
         self.folders_changed(r)
     }
 
-    pub fn add_videos_to_folder(&self, folder: FolderId, videos: &[VideoId]) -> CoreResult<()> {
+    pub async fn add_videos_to_folder(
+        &self,
+        folder: FolderId,
+        videos: &[VideoId],
+    ) -> CoreResult<()> {
         let r = self.with_store(|s| {
             self.own_folder(s, folder)?;
             videos.iter().try_for_each(|v| s.add_to_folder(folder, v))
         });
-        self.folders_changed(r)
+        self.folders_changed(r)?;
+        self.mirror_folders(&[folder]).await
     }
 
-    pub fn remove_videos_from_folder(
+    pub async fn remove_videos_from_folder(
         &self,
         folder: FolderId,
         videos: &[VideoId],
@@ -488,11 +508,12 @@ impl AppService {
                 .iter()
                 .try_for_each(|v| s.remove_from_folder(folder, v))
         });
-        self.folders_changed(r)
+        self.folders_changed(r)?;
+        self.mirror_folders(&[folder]).await
     }
 
     /// Moves videos into `to`, removing them from `from` (or from every folder when `from` is `None`).
-    pub fn move_videos(
+    pub async fn move_videos(
         &self,
         videos: &[VideoId],
         from: Option<FolderId>,
@@ -503,6 +524,7 @@ impl AppService {
             if let Some(f) = from {
                 self.own_folder(s, f)?;
             }
+            let mut touched = vec![to];
             for v in videos {
                 let sources = match from {
                     Some(f) => vec![f],
@@ -510,12 +532,197 @@ impl AppService {
                 };
                 for f in sources.into_iter().filter(|f| *f != to) {
                     s.remove_from_folder(f, v)?;
+                    touched.push(f);
                 }
                 s.add_to_folder(to, v)?;
             }
-            Ok(())
+            Ok(touched)
+        });
+        let touched = self.folders_changed(r)?;
+        self.mirror_folders(&touched).await
+    }
+
+    // Playlist mirroring
+
+    pub async fn list_playlists(&self) -> CoreResult<Vec<PlaylistInfo>> {
+        let mut token = None;
+        let mut out = Vec::new();
+        loop {
+            self.acquire(ActionClass::Read)?;
+            let page = self.driver.list_playlists(token.take()).await?;
+            out.extend(page.playlists);
+            match page.next_token {
+                Some(t) if !t.is_empty() => token = Some(t),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Links a folder to a playlist and pushes the folder's videos to it.
+    pub async fn link_folder_playlist(
+        &self,
+        folder: FolderId,
+        link: PlaylistLink,
+    ) -> CoreResult<String> {
+        let videos = self.with_store(|s| {
+            self.own_folder(s, folder)?;
+            s.folder_video_ids(folder)
+        })?;
+        let playlist = match link {
+            PlaylistLink::Existing(id) => {
+                if id.trim().is_empty() {
+                    return Err(CoreError::Invalid("playlist id is required".into()));
+                }
+                self.with_store(|s| {
+                    s.clear_mirrored(folder)?;
+                    s.set_folder_playlist(folder, Some(&id))
+                })?;
+                id
+            }
+            PlaylistLink::New { title, visibility } => {
+                let title = title.trim().to_string();
+                if title.is_empty() || title.chars().count() > 150 {
+                    return Err(CoreError::Invalid(
+                        "playlist title must be 1-150 chars".into(),
+                    ));
+                }
+                self.acquire(ActionClass::Write)?;
+                let id = self
+                    .driver
+                    .create_playlist(&title, visibility, &videos)
+                    .await?;
+                self.with_store(|s| {
+                    s.clear_mirrored(folder)?;
+                    s.set_folder_playlist(folder, Some(&id))?;
+                    videos
+                        .iter()
+                        .try_for_each(|v| s.set_mirrored(folder, v, true))
+                })?;
+                id
+            }
+        };
+        self.emit(ServiceEvent::FoldersChanged);
+        self.resync_folder_playlist(folder).await?;
+        Ok(playlist)
+    }
+
+    /// Stops mirroring; the playlist itself is left untouched on the channel.
+    pub fn unlink_folder_playlist(&self, folder: FolderId) -> CoreResult<()> {
+        let r = self.with_store(|s| {
+            self.own_folder(s, folder)?;
+            s.clear_mirrored(folder)?;
+            s.set_folder_playlist(folder, None)
         });
         self.folders_changed(r)
+    }
+
+    /// Brings the linked playlist in line with the folder's contents.
+    pub async fn resync_folder_playlist(&self, folder: FolderId) -> CoreResult<MirrorReport> {
+        let (playlist, wanted, mirrored) = self.with_store(|s| {
+            self.own_folder(s, folder)?;
+            let f = s.get_folder(folder)?;
+            let wanted: HashSet<VideoId> = s.folder_video_ids(folder)?.into_iter().collect();
+            let mirrored: HashSet<VideoId> = s.mirrored_video_ids(folder)?.into_iter().collect();
+            Ok((f.playlist_id, wanted, mirrored))
+        })?;
+        let Some(playlist) = playlist else {
+            return Ok(MirrorReport::default());
+        };
+        let mut to_add: Vec<VideoId> = wanted.difference(&mirrored).cloned().collect();
+        let mut to_remove: Vec<VideoId> = mirrored.difference(&wanted).cloned().collect();
+        to_add.sort();
+        to_remove.sort();
+        if !to_remove.is_empty() {
+            self.acquire(ActionClass::Write)?;
+            self.driver
+                .remove_from_playlist(&playlist, &to_remove)
+                .await?;
+            self.with_store(|s| {
+                to_remove
+                    .iter()
+                    .try_for_each(|v| s.set_mirrored(folder, v, false))
+            })?;
+        }
+        if !to_add.is_empty() {
+            self.acquire(ActionClass::Write)?;
+            self.driver.add_to_playlist(&playlist, &to_add).await?;
+            self.with_store(|s| {
+                to_add
+                    .iter()
+                    .try_for_each(|v| s.set_mirrored(folder, v, true))
+            })?;
+        }
+        Ok(MirrorReport {
+            added: to_add.len(),
+            removed: to_remove.len(),
+        })
+    }
+
+    /// Resyncs every linked folder; returns the combined report.
+    pub async fn resync_all_playlists(&self) -> CoreResult<MirrorReport> {
+        let linked: Vec<FolderId> = self.with_store(|s| {
+            Ok(s.list_folders(self.profile)?
+                .into_iter()
+                .filter(|f| f.playlist_id.is_some())
+                .map(|f| f.id)
+                .collect())
+        })?;
+        let mut total = MirrorReport::default();
+        for f in linked {
+            let r = self.resync_folder_playlist(f).await?;
+            total.added += r.added;
+            total.removed += r.removed;
+        }
+        Ok(total)
+    }
+
+    async fn mirror_folders(&self, folders: &[FolderId]) -> CoreResult<()> {
+        let mut seen = HashSet::new();
+        for f in folders {
+            if seen.insert(*f) {
+                self.resync_folder_playlist(*f).await.map_err(|e| {
+                    CoreError::Transient(format!("playlist mirror failed (resync later): {e}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    // Channel deletion
+
+    /// Permanently deletes videos from the channel. Requires `confirmed`.
+    pub async fn delete_videos(&self, ids: &[VideoId], confirmed: bool) -> CoreResult<usize> {
+        if !confirmed {
+            return Err(CoreError::Invalid(
+                "channel deletion requires confirmation".into(),
+            ));
+        }
+        let mut deleted = 0;
+        let mut result = Ok(());
+        for id in ids {
+            if let Err(e) = self.acquire(ActionClass::Delete) {
+                result = Err(e);
+                break;
+            }
+            match self.driver.delete_video(id).await {
+                Ok(()) | Err(CoreError::NotFound(_)) => {}
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+            self.with_store(|s| match s.delete_video(self.profile, id) {
+                Ok(()) | Err(CoreError::NotFound(_)) => Ok(()),
+                Err(e) => Err(e),
+            })?;
+            deleted += 1;
+        }
+        if deleted > 0 {
+            self.emit(ServiceEvent::VideosChanged);
+            self.emit(ServiceEvent::FoldersChanged);
+        }
+        result.map(|_| deleted)
     }
 
     // Upload queue
@@ -595,19 +802,22 @@ impl AppService {
         let before = self.queue_snapshot()?;
         let result = self.queue.tick().await;
         let filed = self.with_store(|s| {
-            let mut n = 0;
+            let mut n = Vec::new();
             for j in s.list_jobs(self.profile, None)? {
                 if let (Some(f), Some(v)) = (j.folder_id, j.video_id.as_ref())
                     && !s.folders_of_video(self.profile, v)?.contains(&f)
                 {
                     s.add_to_folder(f, v)?;
-                    n += 1;
+                    n.push(f);
                 }
             }
             Ok(n)
         })?;
-        if filed > 0 {
+        if !filed.is_empty() {
             self.emit(ServiceEvent::FoldersChanged);
+            if let Err(e) = self.mirror_folders(&filed).await {
+                self.emit(ServiceEvent::Error(e.to_string()));
+            }
         }
         if self.queue_snapshot()? != before {
             self.emit(ServiceEvent::QueueChanged);
@@ -822,10 +1032,12 @@ mod tests {
         let paths: Vec<_> = tree.iter().map(|n| n.path.as_str()).collect();
         assert_eq!(paths, ["Archive", "Archive/2027", "Trips"]);
 
-        env.svc
-            .add_videos_to_folder(trips, &["a".into(), "c".into()])
-            .unwrap();
-        env.svc.add_videos_to_folder(y, &["a".into()]).unwrap();
+        block(
+            env.svc
+                .add_videos_to_folder(trips, &["a".into(), "c".into()]),
+        )
+        .unwrap();
+        block(env.svc.add_videos_to_folder(y, &["a".into()])).unwrap();
         let in_trips = VideoListRequest {
             filter: VideoFilter {
                 folder_id: Some(trips),
@@ -835,7 +1047,7 @@ mod tests {
         };
         assert_eq!(env.svc.cached_videos(&in_trips).unwrap().total, 2);
 
-        env.svc.move_videos(&["a".into()], None, other).unwrap();
+        block(env.svc.move_videos(&["a".into()], None, other)).unwrap();
         let row = env
             .svc
             .cached_videos(&VideoListRequest::default())
@@ -844,13 +1056,9 @@ mod tests {
             .remove(0);
         assert_eq!((row.id.as_str(), row.folder_ids), ("a", vec![other]));
 
-        env.svc
-            .move_videos(&["c".into()], Some(trips), other)
-            .unwrap();
+        block(env.svc.move_videos(&["c".into()], Some(trips), other)).unwrap();
         assert_eq!(env.svc.cached_videos(&in_trips).unwrap().total, 0);
-        env.svc
-            .remove_videos_from_folder(other, &["c".into()])
-            .unwrap();
+        block(env.svc.remove_videos_from_folder(other, &["c".into()])).unwrap();
 
         assert_eq!(env.svc.delete_folder(other).unwrap(), 2);
         assert_eq!(env.svc.folder_tree().unwrap().len(), 1);
@@ -979,6 +1187,109 @@ mod tests {
             (v.title.as_str(), v.visibility, v.view_count),
             ("New", Visibility::Unlisted, Some(5))
         );
+    }
+
+    #[test]
+    fn linked_folder_mirrors_add_remove_move_and_resync() {
+        let env = env_with(sample(), "mirror");
+        block(env.svc.refresh_videos()).unwrap();
+        let trips = env.svc.create_folder(None, "Trips").unwrap();
+        let vlogs = env.svc.create_folder(None, "Vlogs").unwrap();
+        block(
+            env.svc
+                .add_videos_to_folder(trips, &["a".into(), "c".into()]),
+        )
+        .unwrap();
+        assert_eq!(env.driver.calls(MockOp::AddToPlaylist), 0);
+
+        let pl = block(env.svc.link_folder_playlist(
+            trips,
+            PlaylistLink::New {
+                title: "Trips".into(),
+                visibility: Visibility::Private,
+            },
+        ))
+        .unwrap();
+        assert_eq!(env.driver.playlist_videos(&pl).unwrap(), ["a", "c"]);
+        assert_eq!(env.driver.calls(MockOp::AddToPlaylist), 0);
+        let node = env
+            .svc
+            .folder_tree()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == trips);
+        assert_eq!(node.unwrap().playlist_id.as_deref(), Some(pl.as_str()));
+
+        env.driver.seed_playlist("PLv", "Vlogs", &["x"]);
+        assert_eq!(block(env.svc.list_playlists()).unwrap().len(), 2);
+        block(
+            env.svc
+                .link_folder_playlist(vlogs, PlaylistLink::Existing("PLv".into())),
+        )
+        .unwrap();
+
+        block(env.svc.add_videos_to_folder(trips, &["b".into()])).unwrap();
+        assert_eq!(env.driver.playlist_videos(&pl).unwrap(), ["a", "c", "b"]);
+        block(env.svc.remove_videos_from_folder(trips, &["a".into()])).unwrap();
+        assert_eq!(env.driver.playlist_videos(&pl).unwrap(), ["c", "b"]);
+        block(env.svc.move_videos(&["c".into()], Some(trips), vlogs)).unwrap();
+        assert_eq!(env.driver.playlist_videos(&pl).unwrap(), ["b"]);
+        assert_eq!(env.driver.playlist_videos("PLv").unwrap(), ["x", "c"]);
+
+        let r = block(env.svc.resync_all_playlists()).unwrap();
+        assert_eq!(r, MirrorReport::default());
+
+        env.driver
+            .fail_next(MockOp::AddToPlaylist, crate::driver::MockFailure::Transient);
+        assert!(block(env.svc.add_videos_to_folder(vlogs, &["a".into()])).is_err());
+        assert!(
+            env.svc
+                .with_store(|s| s.folder_video_ids(vlogs))
+                .unwrap()
+                .contains(&"a".to_string())
+        );
+        let r = block(env.svc.resync_folder_playlist(vlogs)).unwrap();
+        assert_eq!((r.added, r.removed), (1, 0));
+        assert_eq!(env.driver.playlist_videos("PLv").unwrap(), ["x", "c", "a"]);
+
+        env.svc.unlink_folder_playlist(vlogs).unwrap();
+        block(env.svc.remove_videos_from_folder(vlogs, &["a".into()])).unwrap();
+        assert_eq!(env.driver.playlist_videos("PLv").unwrap(), ["x", "c", "a"]);
+        assert!(
+            block(
+                env.svc
+                    .link_folder_playlist(vlogs, PlaylistLink::Existing(" ".into()))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn delete_videos_requires_confirmation_and_cleans_cache() {
+        let env = env_with(sample(), "delete");
+        block(env.svc.refresh_videos()).unwrap();
+        let f = env.svc.create_folder(None, "F").unwrap();
+        block(env.svc.add_videos_to_folder(f, &["a".into(), "b".into()])).unwrap();
+        assert!(block(env.svc.delete_videos(&["a".into()], false)).is_err());
+        assert_eq!(env.driver.calls(MockOp::Delete), 0);
+
+        let rx = env.svc.subscribe();
+        assert_eq!(
+            block(env.svc.delete_videos(&["a".into(), "zz".into()], true)).unwrap(),
+            2
+        );
+        assert_eq!(env.driver.deleted_videos(), ["a"]);
+        assert!(env.svc.video("a").is_err());
+        assert_eq!(
+            env.svc.with_store(|s| s.folder_video_ids(f)).unwrap(),
+            ["b"]
+        );
+        assert!(rx.try_iter().any(|e| e == ServiceEvent::VideosChanged));
+
+        env.driver
+            .fail_next(MockOp::Delete, crate::driver::MockFailure::Transient);
+        assert!(block(env.svc.delete_videos(&["b".into()], true)).is_err());
+        assert!(env.svc.video("b").is_ok());
     }
 
     #[test]

@@ -331,19 +331,7 @@ pub struct VideosResponse {
     pub videos_total_size: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlaylistInfo {
-    pub id: String,
-    pub title: String,
-    pub visibility: Visibility,
-    pub video_count: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PlaylistPage {
-    pub playlists: Vec<PlaylistInfo>,
-    pub next_token: Option<String>,
-}
+pub use driveyt_core::driver::{PlaylistInfo, PlaylistPage};
 
 fn parse_json<T: for<'de> Deserialize<'de>>(text: &str) -> CoreResult<T> {
     serde_json::from_str(text).map_err(|e| CoreError::Driver(format!("bad response: {e}")))

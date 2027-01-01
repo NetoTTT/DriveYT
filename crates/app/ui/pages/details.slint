@@ -8,6 +8,8 @@ export component DetailsEditor inherits Panel {
     in property <bool> has-selection;
     callback save(string, string, string, int);
     callback remove-from-folder(string);
+    callback delete-video(string);
+    property <bool> confirming: false;
 
     if !root.has-selection: Text { text: "Select a video"; color: #888; }
     if root.has-selection: VerticalLayout {
@@ -23,6 +25,13 @@ export component DetailsEditor inherits Panel {
                 clicked => { root.save(root.details.id, title-edit.text, desc-edit.text, vis.current-index); }
             }
             Button { text: "Remove from folder"; clicked => { root.remove-from-folder(root.details.id); } }
+        }
+        if !root.confirming: Button { text: "Delete from channel"; clicked => { root.confirming = true; } }
+        if root.confirming: HorizontalLayout {
+            spacing: 4px;
+            Text { text: "Delete permanently?"; color: #b00; vertical-alignment: center; }
+            Button { text: "Yes, delete"; clicked => { root.confirming = false; root.delete-video(root.details.id); } }
+            Button { text: "Cancel"; clicked => { root.confirming = false; } }
         }
     }
     Rectangle { }
