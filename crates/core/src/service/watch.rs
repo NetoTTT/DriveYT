@@ -37,14 +37,33 @@ struct DiskFile {
 }
 
 fn scan_dir(root: &Path, dir: &Path, out: &mut Vec<DiskFile>) {
+    let mut seen = std::collections::HashSet::new();
+    scan_dir_inner(root, dir, out, &mut seen, 0);
+}
+
+fn scan_dir_inner(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<DiskFile>,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    if let Ok(real) = std::fs::canonicalize(dir)
+        && !seen.insert(real)
+    {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for e in rd.flatten() {
         let p = e.path();
-        let Ok(meta) = e.metadata() else { continue };
+        let Ok(meta) = std::fs::metadata(&p) else { continue };
         if meta.is_dir() {
-            scan_dir(root, &p, out);
+            scan_dir_inner(root, &p, out, seen, depth + 1);
         } else if meta.is_file() && is_video_file(&p) {
             let Ok(rel) = p.strip_prefix(root) else {
                 continue;
