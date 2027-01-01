@@ -137,6 +137,9 @@ pub struct QueueSnapshot {
     pub finished: usize,
     pub failed: usize,
     pub blocked: usize,
+    pub paused: bool,
+    pub pause_reason: Option<String>,
+    pub consecutive_failures: u32,
 }
 
 pub fn format_duration(secs: Option<u64>) -> String {
@@ -248,6 +251,7 @@ impl AppService {
             config,
         )
         .with_limiter(limiter.clone());
+        let _ = queue.restore_limits();
         Self {
             profile,
             store,
@@ -861,6 +865,10 @@ impl AppService {
             }
         }
         snap.jobs = jobs.iter().map(job_row).collect();
+        let b = self.queue.breaker_status();
+        snap.paused = b.paused;
+        snap.pause_reason = b.reason;
+        snap.consecutive_failures = b.consecutive_failures;
         Ok(snap)
     }
 
@@ -897,6 +905,18 @@ impl AppService {
 
     pub fn next_queue_wakeup(&self) -> CoreResult<Option<Timestamp>> {
         self.queue.next_wakeup()
+    }
+
+    pub fn pause_queue(&self) -> CoreResult<()> {
+        self.queue.pause("paused by user")?;
+        self.emit(ServiceEvent::QueueChanged);
+        Ok(())
+    }
+
+    pub fn resume_queue(&self) -> CoreResult<()> {
+        self.queue.resume()?;
+        self.emit(ServiceEvent::QueueChanged);
+        Ok(())
     }
 
     pub fn retry_job(&self, id: JobId) -> CoreResult<()> {
@@ -1418,5 +1438,42 @@ mod tests {
         assert_eq!(format_duration(None), "");
         assert_eq!(format_duration(Some(5)), "0:05");
         assert_eq!(format_duration(Some(3725)), "1:02:05");
+    }
+
+    #[test]
+    fn limiter_state_restored_on_startup_and_breaker_exposed() {
+        let clock = Arc::new(TestClock(AtomicI64::new(1_000_000)));
+        let store = Store::open_in_memory().unwrap();
+        let profile = store.create_profile("p", None).unwrap().id;
+        store
+            .save_rate_state(
+                profile,
+                &crate::rate_limit::RateSnapshot {
+                    day: crate::rate_limit::day_of(1_000_000),
+                    uploads: 4,
+                    blocked_until: Some(crate::rate_limit::next_day_start(1_000_000)),
+                },
+            )
+            .unwrap();
+        let svc = AppService::with_parts(
+            profile,
+            Arc::new(Mutex::new(store)),
+            Arc::new(MockDriver::default()),
+            Arc::new(RealFs),
+            clock.clone(),
+            QueueConfig::default(),
+        );
+        let status = svc.queue().limiter().daily_status(1_000_000);
+        assert_eq!(status.used, 4);
+        assert!(status.blocked_until.is_some());
+
+        assert!(!svc.queue_snapshot().unwrap().paused);
+        svc.pause_queue().unwrap();
+        let snap = svc.queue_snapshot().unwrap();
+        assert!(snap.paused);
+        assert_eq!(snap.pause_reason.as_deref(), Some("paused by user"));
+        assert_eq!(svc.next_queue_wakeup().unwrap(), None);
+        svc.resume_queue().unwrap();
+        assert!(!svc.queue_snapshot().unwrap().paused);
     }
 }

@@ -8,7 +8,7 @@ use crate::driver::{StudioDriver, UploadRequest, VideoMetadata};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{JobId, ProfileId, Timestamp, UploadJob, UploadState};
 use crate::rate_limit::{ActionClass, Denied, RateLimiter, RateLimits};
-use crate::store::{self, Store};
+use crate::store::{self, QueuePause, Store};
 use crate::verification::{LocalContext, Verdict, VerificationRules, evaluate};
 
 pub trait Clock: Send + Sync {
@@ -59,6 +59,8 @@ pub struct QueueConfig {
     pub verification: VerificationRules,
     pub deletion: DeletionPolicy,
     pub rate_limits: RateLimits,
+    /// Pauses the whole queue after this many consecutive job failures; 0 disables it.
+    pub breaker_threshold: u32,
 }
 
 impl Default for QueueConfig {
@@ -72,6 +74,7 @@ impl Default for QueueConfig {
             verification: VerificationRules::default(),
             deletion: DeletionPolicy::default(),
             rate_limits: RateLimits::default(),
+            breaker_threshold: 3,
         }
     }
 }
@@ -100,6 +103,21 @@ pub struct UploadQueue {
     config: QueueConfig,
     in_flight: Mutex<HashSet<JobId>>,
     limiter: Arc<RateLimiter>,
+    breaker: Mutex<Breaker>,
+}
+
+#[derive(Debug, Default)]
+struct Breaker {
+    consecutive: u32,
+    pause: QueuePause,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BreakerStatus {
+    pub paused: bool,
+    pub reason: Option<String>,
+    pub consecutive_failures: u32,
+    pub threshold: u32,
 }
 
 impl UploadQueue {
@@ -112,6 +130,11 @@ impl UploadQueue {
         config: QueueConfig,
     ) -> Self {
         let limiter = Arc::new(RateLimiter::new(config.rate_limits.clone()));
+        let pause = store
+            .lock()
+            .ok()
+            .and_then(|s| s.load_queue_pause(profile).ok())
+            .unwrap_or_default();
         Self {
             profile,
             store,
@@ -121,7 +144,80 @@ impl UploadQueue {
             config,
             in_flight: Mutex::default(),
             limiter,
+            breaker: Mutex::new(Breaker {
+                consecutive: 0,
+                pause,
+            }),
         }
+    }
+
+    /// Loads the persisted daily count and block into the limiter.
+    pub fn restore_limits(&self) -> CoreResult<()> {
+        if let Some(snap) = self.with_store(|s| s.load_rate_state(self.profile))? {
+            self.limiter.restore(snap, self.clock.now());
+        }
+        Ok(())
+    }
+
+    fn persist_limits(&self) -> CoreResult<()> {
+        let snap = self.limiter.snapshot(self.clock.now());
+        self.with_store(|s| s.save_rate_state(self.profile, &snap))
+    }
+
+    fn breaker(&self) -> std::sync::MutexGuard<'_, Breaker> {
+        self.breaker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn breaker_status(&self) -> BreakerStatus {
+        let b = self.breaker();
+        BreakerStatus {
+            paused: b.pause.paused,
+            reason: b.pause.reason.clone(),
+            consecutive_failures: b.consecutive,
+            threshold: self.config.breaker_threshold,
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.breaker().pause.paused
+    }
+
+    fn set_pause(&self, pause: QueuePause) -> CoreResult<()> {
+        self.with_store(|s| s.save_queue_pause(self.profile, &pause))?;
+        let mut b = self.breaker();
+        b.consecutive = 0;
+        b.pause = pause;
+        Ok(())
+    }
+
+    pub fn pause(&self, reason: &str) -> CoreResult<()> {
+        self.set_pause(QueuePause {
+            paused: true,
+            reason: Some(reason.to_string()),
+        })
+    }
+
+    pub fn resume(&self) -> CoreResult<()> {
+        self.set_pause(QueuePause::default())
+    }
+
+    fn record_success(&self) {
+        self.breaker().consecutive = 0;
+    }
+
+    fn record_failure(&self, msg: &str) -> CoreResult<()> {
+        let threshold = self.config.breaker_threshold;
+        let trip = {
+            let mut b = self.breaker();
+            b.consecutive += 1;
+            threshold > 0 && b.consecutive >= threshold && !b.pause.paused
+        };
+        if trip {
+            self.pause(&format!(
+                "paused after {threshold} consecutive failures: {msg}"
+            ))?;
+        }
+        Ok(())
     }
 
     /// Shares a limiter with other callers (e.g. the service's read/write actions).
@@ -137,7 +233,12 @@ impl UploadQueue {
     /// Consumes a token or returns the time the job should wait until.
     fn acquire(&self, job: &UploadJob, class: ActionClass) -> CoreResult<Option<Timestamp>> {
         match self.limiter.try_acquire(class, self.clock.now()) {
-            Ok(()) => Ok(None),
+            Ok(()) => {
+                if class == ActionClass::UploadStart {
+                    self.persist_limits()?;
+                }
+                Ok(None)
+            }
             Err(d) => {
                 if let Denied::DailyLimit(_) = d {
                     self.event(job.id, "daily_limit", class.as_str())?;
@@ -212,6 +313,9 @@ impl UploadQueue {
     /// Advances up to `max_concurrent` jobs until each one finishes, blocks or has to wait.
     pub async fn tick(&self) -> CoreResult<usize> {
         self.release_expired_limits()?;
+        if self.is_paused() {
+            return Ok(0);
+        }
         let jobs = self.runnable_jobs()?;
         {
             let mut busy = self.in_flight.lock().unwrap();
@@ -232,6 +336,9 @@ impl UploadQueue {
 
     /// Next time any waiting job becomes runnable, if any.
     pub fn next_wakeup(&self) -> CoreResult<Option<Timestamp>> {
+        if self.is_paused() {
+            return Ok(None);
+        }
         let jobs = self.with_store(|s| s.list_jobs(self.profile, None))?;
         Ok(jobs
             .iter()
@@ -247,12 +354,13 @@ impl UploadQueue {
     async fn run_job(&self, id: JobId) -> CoreResult<()> {
         loop {
             let mut job = self.with_store(|s| s.get_job(id))?;
-            if !self.is_runnable(&job, self.clock.now()) {
+            if self.is_paused() || !self.is_runnable(&job, self.clock.now()) {
                 return Ok(());
             }
             let before = job.state;
             match self.step(&mut job).await {
                 Ok(Step::Continue) => {
+                    self.record_success();
                     job.attempts = 0;
                     job.error = None;
                     self.save(&mut job)?;
@@ -266,6 +374,7 @@ impl UploadQueue {
                     return Ok(());
                 }
                 Ok(Step::Done) => {
+                    self.record_success();
                     self.save(&mut job)?;
                     return Ok(());
                 }
@@ -288,6 +397,7 @@ impl UploadQueue {
                     UploadState::BlockedAuth
                 } else {
                     job.next_attempt_at = self.limiter.block_daily(now);
+                    self.persist_limits()?;
                     UploadState::BlockedLimit
                 };
             }
@@ -313,6 +423,9 @@ impl UploadQueue {
         self.event(job.id, "error", &msg)?;
         if job.state.is_blocked() || job.state == UploadState::Failed {
             self.event(job.id, "state", job.state.as_str())?;
+        }
+        if !job.state.is_blocked() {
+            self.record_failure(&msg)?;
         }
         Ok(())
     }
@@ -505,6 +618,7 @@ impl UploadQueue {
     pub fn unblock(&self, state: UploadState) -> CoreResult<usize> {
         if state == UploadState::BlockedLimit {
             self.limiter.clear_daily_block();
+            self.persist_limits()?;
         }
         let jobs = self.with_store(|s| s.list_jobs(self.profile, Some(state)))?;
         for mut j in jobs.iter().cloned() {
@@ -530,6 +644,7 @@ impl UploadQueue {
         }
         if j.state == UploadState::BlockedLimit {
             self.limiter.clear_daily_block();
+            self.persist_limits()?;
         }
         j.state = match j.resume_state.take() {
             Some(s) if !s.is_terminal() && !s.is_blocked() => s,
@@ -563,6 +678,7 @@ mod tests {
     use super::*;
     use crate::driver::{MockDriver, MockFailure, MockOp};
     use crate::models::{NewUploadJob, Visibility};
+    use crate::rate_limit::SECS_PER_DAY;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -677,8 +793,98 @@ mod tests {
                 ..Default::default()
             },
             rate_limits: RateLimits::unlimited(),
+            breaker_threshold: 0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn breaker_pauses_queue_after_consecutive_failures_and_resumes() {
+        let env = Env::new(MockDriver::default(), &[("a", 4), ("b", 4), ("c", 4)]);
+        let q = env.queue(QueueConfig {
+            breaker_threshold: 3,
+            max_attempts: 10,
+            ..cfg()
+        });
+        let a = env.add("a", false);
+        for _ in 0..3 {
+            env.driver.fail_next(MockOp::Start, MockFailure::Transient);
+        }
+        block(q.tick()).unwrap();
+        assert!(!q.is_paused());
+        env.clock.advance(10_000);
+        block(q.tick()).unwrap();
+        env.clock.advance(10_000);
+        block(q.tick()).unwrap();
+        let st = q.breaker_status();
+        assert!(st.paused);
+        assert!(st.reason.unwrap().contains("3 consecutive"));
+        assert_eq!(q.next_wakeup().unwrap(), None);
+        env.clock.advance(10_000);
+        assert_eq!(block(q.tick()).unwrap(), 0);
+        assert_eq!(env.job(a).state, UploadState::Queued);
+
+        let reopened = env.queue(QueueConfig {
+            breaker_threshold: 3,
+            ..cfg()
+        });
+        assert!(reopened.is_paused());
+        reopened.resume().unwrap();
+        assert!(!reopened.is_paused());
+        block(reopened.tick()).unwrap();
+        assert_eq!(env.job(a).state, UploadState::Verified);
+    }
+
+    #[test]
+    fn breaker_counter_resets_on_success() {
+        let env = Env::new(MockDriver::default(), &[("a", 4), ("b", 4)]);
+        let q = env.queue(QueueConfig {
+            breaker_threshold: 2,
+            max_concurrent: 1,
+            ..cfg()
+        });
+        let a = env.add("a", false);
+        env.driver.fail_next(MockOp::Start, MockFailure::Transient);
+        block(q.tick()).unwrap();
+        assert_eq!(q.breaker_status().consecutive_failures, 1);
+        env.clock.advance(10_000);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(a).state, UploadState::Verified);
+        assert_eq!(q.breaker_status().consecutive_failures, 0);
+        assert!(!q.is_paused());
+    }
+
+    #[test]
+    fn daily_usage_and_block_survive_restart() {
+        let env = Env::new(MockDriver::default(), &[("a", 4), ("b", 4)]);
+        let mut limits = RateLimits::unlimited();
+        limits.daily_uploads = Some(1);
+        let conf = QueueConfig {
+            rate_limits: limits,
+            ..cfg()
+        };
+        let q = env.queue(conf.clone());
+        env.add("a", false);
+        let b = env.add("b", false);
+        block(q.tick()).unwrap();
+        drop(q);
+        let q2 = env.queue(conf.clone());
+        q2.restore_limits().unwrap();
+        assert_eq!(q2.limiter().daily_status(env.clock.now()).used, 1);
+        block(q2.tick()).unwrap();
+        assert_eq!(env.job(b).state, UploadState::Queued);
+        assert!(env.job(b).next_attempt_at >= SECS_PER_DAY);
+
+        env.driver.fail_next(MockOp::Start, MockFailure::Limit);
+        env.clock.advance(SECS_PER_DAY);
+        block(q2.tick()).unwrap();
+        assert_eq!(env.job(b).state, UploadState::BlockedLimit);
+        let q3 = env.queue(conf);
+        q3.restore_limits().unwrap();
+        assert_eq!(
+            q3.limiter().is_daily_blocked(env.clock.now()),
+            Some(2 * SECS_PER_DAY)
+        );
     }
 
     #[test]

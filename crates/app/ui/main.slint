@@ -22,6 +22,8 @@ export component MainWindow inherits Window {
     in property <bool> busy;
     in property <[JobItem]> jobs;
     in property <string> queue-summary;
+    in property <bool> queue-paused;
+    in property <string> queue-pause-reason;
     in property <VideoDetails> details;
     in property <bool> has-selection;
     in property <string> status-text;
@@ -56,6 +58,8 @@ export component MainWindow inherits Window {
     callback cancel-job <=> queue.cancel;
     callback clear-finished <=> queue.clear-finished;
     callback unblock <=> queue.unblock;
+    callback pause-queue <=> queue.pause-queue;
+    callback resume-queue <=> queue.resume-queue;
     callback save-details <=> editor.save;
     callback remove-from-folder <=> editor.remove-from-folder;
     callback change-thumbnail <=> editor.change-thumbnail;
@@ -88,7 +92,7 @@ export component MainWindow inherits Window {
                 width: 320px;
                 spacing: 8px;
                 editor := DetailsEditor { details: root.details; has-selection: root.has-selection; }
-                queue := UploadQueue { vertical-stretch: 1; jobs: root.jobs; summary: root.queue-summary; }
+                queue := UploadQueue { vertical-stretch: 1; jobs: root.jobs; summary: root.queue-summary; paused: root.queue-paused; pause-reason: root.queue-pause-reason; }
             }
         }
         Text { text: root.status-text; color: #555; }

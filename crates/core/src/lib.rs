@@ -14,8 +14,10 @@ pub use deletion::{DeleteDecision, DeletionPolicy};
 pub use driver::{MockDriver, StudioDriver};
 pub use error::{CoreError, CoreResult};
 pub use folders::FolderNode;
-pub use queue::{QueueConfig, UploadQueue};
-pub use rate_limit::{ActionClass, BucketSpec, Denied, RateLimiter, RateLimits};
+pub use queue::{BreakerStatus, QueueConfig, UploadQueue};
+pub use rate_limit::{
+    ActionClass, BucketSpec, Denied, JitterRng, RateLimiter, RateLimits, RateSnapshot, XorShiftRng,
+};
 pub use service::{
     AppService, BulkItemResult, BulkReport, EnqueueOptions, EnqueueReport, JobRow, MirrorReport,
     PlaylistLink, QueueSnapshot, ServiceEvent, VideoFilter, VideoListPage, VideoListRequest,

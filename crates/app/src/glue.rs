@@ -329,6 +329,8 @@ impl Ctx {
             )
             .into(),
         );
+        w.set_queue_paused(snap.paused);
+        w.set_queue_pause_reason(snap.pause_reason.clone().unwrap_or_default().into());
         let items = snap
             .jobs
             .into_iter()
@@ -650,6 +652,16 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, label: St
             for s in [UploadState::BlockedAuth, UploadState::BlockedLimit] {
                 c.report(c.service.unblock(s));
             }
+        })
+    });
+    window.on_pause_queue(|| {
+        with_ctx(|c| {
+            let _ = c.report(c.service.pause_queue());
+        })
+    });
+    window.on_resume_queue(|| {
+        with_ctx(|c| {
+            let _ = c.report(c.service.resume_queue());
         })
     });
     window.on_change_thumbnail(|id| {

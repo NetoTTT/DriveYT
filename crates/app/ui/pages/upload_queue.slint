@@ -6,6 +6,10 @@ export component UploadQueue inherits Panel {
     title: "Upload queue";
     in property <[JobItem]> jobs;
     in property <string> summary;
+    in property <bool> paused;
+    in property <string> pause-reason;
+    callback pause-queue();
+    callback resume-queue();
     callback pick-files(int, bool);
     callback pick-folder(int, bool);
     callback retry(int);
@@ -21,6 +25,15 @@ export component UploadQueue inherits Panel {
         Button { text: "Add folder"; clicked => { root.pick-folder(vis.current-index, del.checked); } }
     }
     Text { text: root.summary; color: #555; font-size: 11px; }
+    if root.paused: Rectangle {
+        background: #fdecea;
+        HorizontalLayout {
+            padding: 4px;
+            spacing: 4px;
+            Text { text: "Queue paused: " + root.pause-reason; color: #b00; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+            Button { text: "Resume queue"; clicked => { root.resume-queue(); } }
+        }
+    }
     ListView {
         vertical-stretch: 1;
         for j in root.jobs: VerticalLayout {
@@ -41,5 +54,6 @@ export component UploadQueue inherits Panel {
         spacing: 4px;
         Button { text: "Clear finished"; clicked => { root.clear-finished(); } }
         Button { text: "Resume blocked"; clicked => { root.unblock(); } }
+        if !root.paused: Button { text: "Pause queue"; clicked => { root.pause-queue(); } }
     }
 }

@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::*;
+use crate::rate_limit::RateSnapshot;
 
 const MIGRATIONS: &[&str] = &[
     r#"
@@ -89,7 +90,23 @@ CREATE TABLE playlist_mirror (
     PRIMARY KEY (folder_id, video_id)
 );
 "#,
+    r#"
+CREATE TABLE rate_state (
+    profile_id INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+    utc_day INTEGER NOT NULL DEFAULT 0,
+    upload_count INTEGER NOT NULL DEFAULT 0,
+    blocked_until INTEGER,
+    queue_paused INTEGER NOT NULL DEFAULT 0,
+    pause_reason TEXT
+);
+"#,
 ];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueuePause {
+    pub paused: bool,
+    pub reason: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VideoSort {
@@ -766,6 +783,59 @@ impl Store {
 
     // Job events
 
+    pub fn load_rate_state(&self, profile: ProfileId) -> CoreResult<Option<RateSnapshot>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT utc_day, upload_count, blocked_until FROM rate_state WHERE profile_id = ?1",
+                params![profile],
+                |r| {
+                    Ok(RateSnapshot {
+                        day: r.get(0)?,
+                        uploads: r.get(1)?,
+                        blocked_until: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn save_rate_state(&self, profile: ProfileId, snap: &RateSnapshot) -> CoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO rate_state (profile_id, utc_day, upload_count, blocked_until)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(profile_id) DO UPDATE SET utc_day = ?2, upload_count = ?3, blocked_until = ?4",
+            params![profile, snap.day, snap.uploads, snap.blocked_until],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_queue_pause(&self, profile: ProfileId) -> CoreResult<QueuePause> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT queue_paused, pause_reason FROM rate_state WHERE profile_id = ?1",
+                params![profile],
+                |r| {
+                    Ok(QueuePause {
+                        paused: r.get(0)?,
+                        reason: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn save_queue_pause(&self, profile: ProfileId, pause: &QueuePause) -> CoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO rate_state (profile_id, queue_paused, pause_reason) VALUES (?1, ?2, ?3)
+             ON CONFLICT(profile_id) DO UPDATE SET queue_paused = ?2, pause_reason = ?3",
+            params![profile, pause.paused, pause.reason],
+        )?;
+        Ok(())
+    }
+
     pub fn add_job_event(&self, job: JobId, kind: &str, message: &str) -> CoreResult<JobEvent> {
         let at = now();
         self.conn.execute(
@@ -1053,5 +1123,33 @@ mod tests {
         assert_eq!(s.get_job(j.id).unwrap().folder_id, None);
         s.delete_job(j.id).unwrap();
         assert!(s.list_job_events(j.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rate_state_and_pause_persist() {
+        let (s, p) = setup();
+        assert_eq!(s.load_rate_state(p).unwrap(), None);
+        assert_eq!(s.load_queue_pause(p).unwrap(), QueuePause::default());
+        let snap = RateSnapshot {
+            day: 3,
+            uploads: 7,
+            blocked_until: Some(4 * 86_400),
+        };
+        s.save_rate_state(p, &snap).unwrap();
+        let pause = QueuePause {
+            paused: true,
+            reason: Some("x".into()),
+        };
+        s.save_queue_pause(p, &pause).unwrap();
+        assert_eq!(s.load_rate_state(p).unwrap(), Some(snap));
+        assert_eq!(s.load_queue_pause(p).unwrap(), pause);
+        let snap2 = RateSnapshot {
+            day: 4,
+            uploads: 1,
+            blocked_until: None,
+        };
+        s.save_rate_state(p, &snap2).unwrap();
+        assert_eq!(s.load_rate_state(p).unwrap(), Some(snap2));
+        assert_eq!(s.load_queue_pause(p).unwrap(), pause);
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::models::Timestamp;
 
@@ -50,6 +51,8 @@ impl BucketSpec {
 pub struct RateLimits {
     pub buckets: HashMap<ActionClass, BucketSpec>,
     pub daily_uploads: Option<u32>,
+    /// Random extra delay, in seconds, added to bucket waits.
+    pub jitter_max_secs: u32,
 }
 
 impl Default for RateLimits {
@@ -62,6 +65,7 @@ impl Default for RateLimits {
                 (ActionClass::Delete, BucketSpec::new(5, 60)),
             ]),
             daily_uploads: Some(50),
+            jitter_max_secs: 20,
         }
     }
 }
@@ -71,6 +75,7 @@ impl RateLimits {
         Self {
             buckets: HashMap::new(),
             daily_uploads: None,
+            jitter_max_secs: 0,
         }
     }
 
@@ -78,6 +83,52 @@ impl RateLimits {
         self.buckets.insert(class, spec);
         self
     }
+
+    pub fn with_jitter(mut self, max_secs: u32) -> Self {
+        self.jitter_max_secs = max_secs;
+        self
+    }
+}
+
+pub trait JitterRng: Send + Sync {
+    fn next_u64(&self) -> u64;
+}
+
+/// Small xorshift generator; jitter does not need cryptographic quality.
+#[derive(Debug)]
+pub struct XorShiftRng(AtomicU64);
+
+impl XorShiftRng {
+    pub fn new(seed: u64) -> Self {
+        Self(AtomicU64::new(seed.max(1)))
+    }
+
+    pub fn from_time() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        Self::new(nanos ^ 0x9E37_79B9_7F4A_7C15)
+    }
+}
+
+impl JitterRng for XorShiftRng {
+    fn next_u64(&self) -> u64 {
+        let mut x = self.0.load(Ordering::Relaxed);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0.store(x, Ordering::Relaxed);
+        x
+    }
+}
+
+/// Persistable part of the limiter: today's upload count and YouTube's block.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RateSnapshot {
+    pub day: i64,
+    pub uploads: u32,
+    pub blocked_until: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +196,13 @@ struct State {
 pub struct RateLimiter {
     limits: RateLimits,
     state: Mutex<State>,
+    rng: Box<dyn JitterRng>,
+}
+
+impl std::fmt::Debug for dyn JitterRng {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JitterRng")
+    }
 }
 
 pub fn day_of(now: Timestamp) -> i64 {
@@ -167,7 +225,39 @@ impl RateLimiter {
                 buckets: HashMap::new(),
                 daily,
             }),
+            rng: Box::new(XorShiftRng::from_time()),
         }
+    }
+
+    pub fn with_rng(mut self, rng: impl JitterRng + 'static) -> Self {
+        self.rng = Box::new(rng);
+        self
+    }
+
+    fn jitter(&self) -> i64 {
+        match self.limits.jitter_max_secs {
+            0 => 0,
+            max => (self.rng.next_u64() % (max as u64 + 1)) as i64,
+        }
+    }
+
+    pub fn snapshot(&self, now: Timestamp) -> RateSnapshot {
+        let mut st = self.lock();
+        Self::roll_day(&mut st.daily, now);
+        RateSnapshot {
+            day: st.daily.day,
+            uploads: st.daily.used,
+            blocked_until: st.daily.blocked_until,
+        }
+    }
+
+    /// Restores persisted state; a snapshot from another UTC day only keeps a still-active block.
+    pub fn restore(&self, snap: RateSnapshot, now: Timestamp) {
+        let mut st = self.lock();
+        st.daily.day = snap.day;
+        st.daily.used = snap.uploads;
+        st.daily.blocked_until = snap.blocked_until;
+        Self::roll_day(&mut st.daily, now);
     }
 
     pub fn unlimited() -> Self {
@@ -232,7 +322,7 @@ impl RateLimiter {
         if bucket.tokens >= 1.0 {
             Ok(Some(class))
         } else {
-            Err(Denied::RetryAt(bucket.ready_at(now)))
+            Err(Denied::RetryAt(bucket.ready_at(now) + self.jitter()))
         }
     }
 
@@ -402,5 +492,90 @@ mod tests {
             l.try_acquire(ActionClass::UploadStart, 1),
             Err(Denied::DailyLimit(_))
         ));
+    }
+
+    struct SeqRng(Mutex<Vec<u64>>);
+    impl JitterRng for SeqRng {
+        fn next_u64(&self) -> u64 {
+            self.0.lock().unwrap().remove(0)
+        }
+    }
+
+    #[test]
+    fn jitter_extends_bucket_waits_within_bound() {
+        let l = RateLimiter::new(
+            RateLimits::unlimited()
+                .with(ActionClass::Write, BucketSpec::new(1, 60))
+                .with_jitter(10),
+        )
+        .with_rng(SeqRng(Mutex::new(vec![7, 23, 10])));
+        l.try_acquire(ActionClass::Write, 0).unwrap();
+        assert_eq!(
+            l.try_acquire(ActionClass::Write, 0),
+            Err(Denied::RetryAt(67))
+        );
+        assert_eq!(
+            l.try_acquire(ActionClass::Write, 0),
+            Err(Denied::RetryAt(61))
+        );
+        assert_eq!(
+            l.try_acquire(ActionClass::Write, 0),
+            Err(Denied::RetryAt(70))
+        );
+    }
+
+    #[test]
+    fn default_rng_jitter_stays_in_range() {
+        let l = RateLimiter::new(
+            RateLimits::unlimited()
+                .with(ActionClass::Write, BucketSpec::new(1, 60))
+                .with_jitter(5),
+        );
+        l.try_acquire(ActionClass::Write, 0).unwrap();
+        for _ in 0..200 {
+            let at = l.check(ActionClass::Write, 0).unwrap_err().at();
+            assert!((60..=65).contains(&at));
+        }
+    }
+
+    #[test]
+    fn snapshot_restore_round_trip_and_day_rollover() {
+        let mut limits = RateLimits::unlimited();
+        limits.daily_uploads = Some(2);
+        let t = 5 * SECS_PER_DAY + 10;
+        let a = RateLimiter::new(limits.clone());
+        a.try_acquire(ActionClass::UploadStart, t).unwrap();
+        a.try_acquire(ActionClass::UploadStart, t).unwrap();
+        let snap = a.snapshot(t);
+        assert_eq!(
+            snap,
+            RateSnapshot {
+                day: 5,
+                uploads: 2,
+                blocked_until: None
+            }
+        );
+
+        let b = RateLimiter::new(limits.clone());
+        b.restore(snap, t + 100);
+        assert!(matches!(
+            b.try_acquire(ActionClass::UploadStart, t + 100),
+            Err(Denied::DailyLimit(_))
+        ));
+
+        let c = RateLimiter::new(limits.clone());
+        c.restore(snap, 6 * SECS_PER_DAY);
+        assert_eq!(c.daily_status(6 * SECS_PER_DAY).used, 0);
+
+        let d = RateLimiter::new(limits);
+        let blocked = RateSnapshot {
+            day: 5,
+            uploads: 0,
+            blocked_until: Some(6 * SECS_PER_DAY),
+        };
+        d.restore(blocked, t);
+        assert_eq!(d.is_daily_blocked(t), Some(6 * SECS_PER_DAY));
+        d.restore(blocked, 6 * SECS_PER_DAY);
+        assert_eq!(d.is_daily_blocked(6 * SECS_PER_DAY), None);
     }
 }
