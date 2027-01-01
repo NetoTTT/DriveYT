@@ -117,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let thumbs_dir = match mode {
         BackendMode::Mock => std::env::temp_dir().join("driveyt-mock-thumbnails"),
-        _ => dir.join("thumbnails"),
+        _ => dir.join("thumbnails-320"),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

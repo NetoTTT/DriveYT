@@ -440,11 +440,12 @@ pub struct RawVideo {
 
 impl RawVideo {
     pub fn into_video(self) -> Video {
-        let thumbnail_url = self
-            .thumbnail_details
-            .thumbnails
+        let thumbs = &self.thumbnail_details.thumbnails;
+        let thumbnail_url = thumbs
             .iter()
-            .max_by_key(|t| t.width.unwrap_or(0))
+            .filter(|t| t.width.unwrap_or(0) >= 320)
+            .min_by_key(|t| t.width.unwrap_or(0))
+            .or_else(|| thumbs.iter().max_by_key(|t| t.width.unwrap_or(0)))
             .map(|t| t.url.clone())
             .filter(|u| !u.is_empty());
         Video {
