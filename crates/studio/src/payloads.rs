@@ -79,7 +79,10 @@ fn video_mask() -> Value {
         "processingProgress": { "all": true },
         "videoResolutions": { "all": true },
         "videoPrechecks": { "all": true },
-        "permissions": { "all": true }
+        "permissions": { "all": true },
+        "statusDetails": { "all": true },
+        "uploadErrorMessage": true,
+        "processingFailureReason": true
     })
 }
 
@@ -229,17 +232,81 @@ pub fn video_delete(video_id: &str) -> Value {
     json!({ "videoId": video_id })
 }
 
-fn lenient_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
-    Ok(match Option::<Value>::deserialize(d)? {
-        Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)),
-        Some(Value::String(s)) => s.parse().ok(),
+fn value_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)),
+        Value::String(s) => {
+            let s = s.trim();
+            s.parse().ok().or_else(|| {
+                s.parse::<f64>()
+                    .ok()
+                    .filter(|f| *f >= 0.0)
+                    .map(|f| f as u64)
+            })
+        }
         _ => None,
+    }
+}
+
+fn lenient_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(Option::<Value>::deserialize(d)?
+        .as_ref()
+        .and_then(value_u64))
+}
+
+fn value_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn lenient_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<Value>::deserialize(d)?
+        .as_ref()
+        .and_then(value_string)
+        .unwrap_or_default())
+}
+
+fn lenient_opt_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<Value>::deserialize(d)?
+        .as_ref()
+        .and_then(value_string)
+        .filter(|s| !s.is_empty()))
+}
+
+fn lenient_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(match Option::<Value>::deserialize(d)? {
+        Some(Value::Array(a)) => a
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect(),
+        _ => Vec::new(),
     })
+}
+
+fn lenient_obj<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    Ok(Option::<Value>::deserialize(d)?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default())
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RawThumb {
+    #[serde(deserialize_with = "lenient_string")]
     pub url: String,
     #[serde(deserialize_with = "lenient_u64")]
     pub width: Option<u64>,
@@ -248,6 +315,7 @@ pub struct RawThumb {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RawThumbDetails {
+    #[serde(deserialize_with = "lenient_vec")]
     pub thumbnails: Vec<RawThumb>,
 }
 
@@ -261,18 +329,26 @@ pub struct RawMetrics {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RawResolutions {
+    #[serde(deserialize_with = "lenient_opt_string")]
     pub status_sd: Option<String>,
+    #[serde(deserialize_with = "lenient_opt_string")]
     pub status_hd: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RawVideo {
+    #[serde(deserialize_with = "lenient_string")]
     pub video_id: String,
+    #[serde(deserialize_with = "lenient_string")]
     pub title: String,
+    #[serde(deserialize_with = "lenient_string")]
     pub description: String,
+    #[serde(deserialize_with = "lenient_string")]
     pub privacy: String,
+    #[serde(deserialize_with = "lenient_opt_string")]
     pub status: Option<String>,
+    #[serde(deserialize_with = "lenient_opt_string")]
     pub draft_status: Option<String>,
     #[serde(deserialize_with = "lenient_u64")]
     pub length_seconds: Option<u64>,
@@ -280,12 +356,17 @@ pub struct RawVideo {
     pub video_duration_ms: Option<u64>,
     #[serde(deserialize_with = "lenient_u64")]
     pub time_published_seconds: Option<u64>,
+    #[serde(deserialize_with = "lenient_obj")]
     pub thumbnail_details: RawThumbDetails,
+    #[serde(deserialize_with = "lenient_obj")]
     pub metrics: RawMetrics,
+    #[serde(deserialize_with = "lenient_obj")]
     pub video_resolutions: RawResolutions,
     pub video_prechecks: Value,
     pub processing_progress: Option<Value>,
     pub status_details: Value,
+    pub upload_error_message: Value,
+    pub processing_failure_reason: Value,
 }
 
 impl RawVideo {
@@ -320,33 +401,58 @@ impl RawVideo {
             self.video_prechecks
                 .get(k)?
                 .get("checksSummary")?
-                .get("status")?
-                .as_str()
-                .map(String::from)
+                .get("status")
+                .and_then(value_string)
+        })
+        .or_else(|| {
+            (self.video_prechecks.get("copyrightPrechecksDone")? == &Value::Bool(false))
+                .then(|| "UPLOAD_CHECKS_DATA_SUMMARY_STATUS_IN_PROGRESS".to_string())
         })
     }
 
     fn failure_reason(&self) -> Option<String> {
-        self.status_details
-            .get("failureReason")
-            .or_else(|| self.status_details.get("rejectionReason"))
-            .and_then(Value::as_str)
-            .map(String::from)
+        let text = |v: &Value| -> Option<String> {
+            match v {
+                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                Value::Object(_) => ["/message", "/reason", "/simpleText", "/runs/0/text"]
+                    .iter()
+                    .find_map(|p| v.pointer(p).and_then(value_string))
+                    .filter(|s| !s.is_empty()),
+                _ => None,
+            }
+        };
+        ["failureReason", "rejectionReason", "uploadStatusReason"]
+            .iter()
+            .find_map(|k| self.status_details.get(k).and_then(text))
+            .or_else(|| text(&self.processing_failure_reason))
+            .or_else(|| text(&self.upload_error_message))
+    }
+
+    fn progress_active(&self) -> bool {
+        match &self.processing_progress {
+            None | Some(Value::Null) => false,
+            Some(Value::Object(m)) if m.is_empty() => false,
+            Some(p) => {
+                let status = p
+                    .get("processingStatus")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                !(status.ends_with("_SUCCEEDED") || status.ends_with("_COMPLETED"))
+            }
+        }
     }
 
     pub fn processing_info(&self) -> ProcessingInfo {
         let length_secs = self
             .video_duration_ms
+            .filter(|ms| *ms > 0)
             .map(|ms| ms as f64 / 1000.0)
             .or(self.length_seconds.map(|s| s as f64));
         ProcessingInfo {
             status: self.status.clone().unwrap_or_default(),
             draft_status: self.draft_status.clone(),
             failure_reason: self.failure_reason(),
-            processing_in_progress: self
-                .processing_progress
-                .as_ref()
-                .is_some_and(|p| !p.is_null()),
+            processing_in_progress: self.progress_active(),
             resolution_sd: self.video_resolutions.status_sd.clone(),
             resolution_hd: self.video_resolutions.status_hd.clone(),
             checks_status: self.checks_status(),
@@ -358,7 +464,9 @@ impl RawVideo {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VideosResponse {
+    #[serde(deserialize_with = "lenient_vec")]
     pub videos: Vec<RawVideo>,
+    #[serde(deserialize_with = "lenient_opt_string")]
     pub next_page_token: Option<String>,
     #[serde(deserialize_with = "lenient_u64")]
     pub videos_total_size: Option<u64>,
@@ -370,21 +478,112 @@ fn parse_json<T: for<'de> Deserialize<'de>>(text: &str) -> CoreResult<T> {
     serde_json::from_str(text).map_err(|e| CoreError::Driver(format!("bad response: {e}")))
 }
 
+fn looks_signed_out(body: &str, v: &Value) -> bool {
+    let t = body.trim_start();
+    if t.starts_with('<') {
+        let lower = t.to_ascii_lowercase();
+        return lower.contains("accounts.google.com") || lower.contains("servicelogin");
+    }
+    v.pointer("/responseContext/mainAppWebResponseContext/loggedOut")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || v.pointer("/responseContext/mainAppWebResponseContext/loggedIn")
+            .and_then(Value::as_bool)
+            == Some(false)
+}
+
+fn error_fields(v: &Value) -> Option<(String, String, Option<u64>)> {
+    if let Some(e) = v.get("error").filter(|e| e.is_object()) {
+        let msg = e.get("message").and_then(value_string).unwrap_or_default();
+        let mut status = e.get("status").and_then(value_string).unwrap_or_default();
+        if let Some(reason) = e.pointer("/errors/0/reason").and_then(value_string) {
+            status = format!("{status} {reason}");
+        }
+        if let Some(reason) = e.pointer("/details/0/reason").and_then(value_string) {
+            status = format!("{status} {reason}");
+        }
+        return Some((status, msg, e.get("code").and_then(value_u64)));
+    }
+    let em = v.get("errorMessage")?;
+    let msg = ["/simpleText", "/runs/0/text", "/message"]
+        .iter()
+        .find_map(|p| em.pointer(p).and_then(value_string))
+        .or_else(|| value_string(em))
+        .unwrap_or_default();
+    let reason = v
+        .get("errorReason")
+        .or_else(|| v.get("reason"))
+        .and_then(value_string)
+        .unwrap_or_default();
+    Some((reason, msg, None))
+}
+
+fn classify_error(status: &str, msg: &str, code: u64) -> CoreError {
+    let s = status.to_ascii_uppercase();
+    let m = msg.to_ascii_lowercase();
+    let text = if msg.is_empty() { status.trim() } else { msg };
+    if s.contains("UNAUTHENTICATED")
+        || s.contains("LOGIN_REQUIRED")
+        || s.contains("AUTH")
+        || code == 401
+        || m.contains("sign in")
+        || m.contains("session expired")
+        || m.contains("not logged in")
+    {
+        return CoreError::AuthRequired;
+    }
+    if s.contains("RESOURCE_EXHAUSTED")
+        || s.contains("QUOTA")
+        || s.contains("LIMIT")
+        || s.contains("RATE_LIMIT")
+        || code == 429
+        || m.contains("quota")
+        || m.contains("upload limit")
+        || m.contains("daily limit")
+        || m.contains("too many")
+    {
+        return CoreError::UploadLimit(text.to_string());
+    }
+    if s.contains("PERMISSION_DENIED") || code == 403 {
+        return CoreError::AuthRequired;
+    }
+    if s.contains("NOT_FOUND") || code == 404 {
+        return CoreError::NotFound(text.to_string());
+    }
+    if s.contains("INVALID_ARGUMENT") || s.contains("FAILED_PRECONDITION") || code == 400 {
+        return CoreError::Invalid(text.to_string());
+    }
+    if s.contains("UNAVAILABLE")
+        || s.contains("INTERNAL")
+        || s.contains("DEADLINE_EXCEEDED")
+        || (500..=599).contains(&code)
+    {
+        return CoreError::Transient(text.to_string());
+    }
+    CoreError::Driver(format!("studio error: {}", text))
+}
+
 /// Maps an HTTP status + youtubei body to a CoreError when the call failed.
+/// Also catches errors, signed-out pages and error payloads sent with a 2xx status.
 pub fn check_response(status: u16, body: &str) -> CoreResult<Value> {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let msg = v
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    if looks_signed_out(body, &v) {
+        return Err(CoreError::AuthRequired);
+    }
+    let err = error_fields(&v);
     match status {
-        200..=299 => Ok(v),
-        401 | 403 => Err(CoreError::AuthRequired),
-        404 => Err(CoreError::NotFound(msg)),
-        429 => Err(CoreError::UploadLimit(msg)),
-        500..=599 => Err(CoreError::Transient(format!("http {status}: {msg}"))),
-        _ => Err(CoreError::Driver(format!("http {status}: {msg}"))),
+        200..=299 => match err {
+            Some((s, m, c)) => Err(classify_error(&s, &m, c.unwrap_or(0))),
+            None => Ok(v),
+        },
+        401 => Err(CoreError::AuthRequired),
+        _ => {
+            let (s, m, _) = err.unwrap_or_default();
+            match classify_error(&s, &m, status as u64) {
+                CoreError::Driver(_) => Err(CoreError::Driver(format!("http {status}: {m}"))),
+                e => Err(e),
+            }
+        }
     }
 }
 
@@ -721,7 +920,149 @@ mod tests {
         ));
         assert!(matches!(
             check_response(400, r#"{"error":{"message":"bad"}}"#),
-            Err(CoreError::Driver(m)) if m.contains("bad")
+            Err(CoreError::Invalid(m)) if m.contains("bad")
         ));
+        assert!(matches!(
+            check_response(418, r#"{"error":{"message":"teapot"}}"#),
+            Err(CoreError::Driver(m)) if m.contains("teapot")
+        ));
+        assert!(matches!(
+            check_response(403, ""),
+            Err(CoreError::AuthRequired)
+        ));
+    }
+
+    const VARIANCE: &str = include_str!("../tests/fixtures/variance_video.json");
+    const ERR_QUOTA: &str = include_str!("../tests/fixtures/error_quota.json");
+    const ERR_AUTH: &str = include_str!("../tests/fixtures/error_auth_200.json");
+    const SIGNED_OUT: &str = include_str!("../tests/fixtures/signed_out.json");
+    const SIGNED_OUT_HTML: &str = include_str!("../tests/fixtures/signed_out.html");
+    const CREATE_LIMIT: &str = include_str!("../tests/fixtures/createvideo_limit.json");
+
+    #[test]
+    fn processing_info_fills_every_field() {
+        let raw = parse_raw_videos(GET).unwrap();
+        let info = raw[0].processing_info();
+        assert_eq!(
+            info.resolution_sd.as_deref(),
+            Some("RESOLUTION_STATUS_UNKNOWN")
+        );
+        assert_eq!(info.resolution_hd, None);
+        assert_eq!(info.length_secs, Some(0.0));
+        assert!(info.failure_reason.is_none());
+
+        let raw = parse_raw_videos(VARIANCE).unwrap();
+        let ok = raw[0].processing_info();
+        assert_eq!(ok.status, "VIDEO_STATUS_PROCESSED");
+        assert_eq!(ok.draft_status.as_deref(), Some("DRAFT_STATUS_NONE"));
+        assert_eq!(ok.resolution_sd.as_deref(), Some("RESOLUTION_STATUS_DONE"));
+        assert_eq!(ok.resolution_hd.as_deref(), Some("RESOLUTION_STATUS_DONE"));
+        assert_eq!(
+            ok.checks_status.as_deref(),
+            Some("UPLOAD_CHECKS_DATA_SUMMARY_STATUS_COMPLETED")
+        );
+        assert!(
+            !ok.processing_in_progress,
+            "empty processingProgress is not active"
+        );
+        assert_eq!(ok.length_secs, Some(61.5));
+        assert!(ok.failure_reason.is_none());
+    }
+
+    #[test]
+    fn numbers_as_strings_and_nulls_are_tolerated() {
+        let page = parse_video_page(VARIANCE).unwrap();
+        assert!(page.next_token.is_none());
+        let v = &page.videos[0];
+        assert_eq!(v.title, "");
+        assert_eq!(v.duration_secs, Some(61));
+        assert_eq!(v.view_count, Some(1234));
+        assert_eq!(v.published_at, Some(1_700_000_000));
+        assert_eq!(
+            v.thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/l.jpg")
+        );
+    }
+
+    #[test]
+    fn missing_fields_default_safely() {
+        let raw = parse_raw_videos(VARIANCE).unwrap();
+        let failed = raw[1].processing_info();
+        assert_eq!(failed.status, "VIDEO_STATUS_FAILED");
+        assert_eq!(
+            failed.failure_reason.as_deref(),
+            Some("Processing abandoned")
+        );
+        assert!(failed.resolution_sd.is_none());
+        assert!(failed.checks_status.is_none());
+        assert!(failed.length_secs.is_none());
+        assert!(!failed.processing_in_progress);
+        let v = raw.into_iter().nth(1).unwrap().into_video();
+        assert_eq!(v.visibility, Visibility::Private);
+        assert!(v.view_count.is_none());
+
+        let empty = parse_raw_videos(r#"{"videos":[{}]}"#).unwrap();
+        let info = empty[0].processing_info();
+        assert_eq!(info.status, "");
+        assert!(
+            parse_video_page(r#"{"videos":null}"#)
+                .unwrap()
+                .videos
+                .is_empty()
+        );
+        let progress = parse_raw_videos(
+            r#"{"videos":[{"processingProgress":{"processingStatus":"PROGRESS_STATUS_SUCCEEDED"}}]}"#,
+        )
+        .unwrap();
+        assert!(!progress[0].processing_info().processing_in_progress);
+    }
+
+    #[test]
+    fn error_bodies_map_to_core_errors() {
+        assert!(matches!(
+            check_response(429, ERR_QUOTA),
+            Err(CoreError::UploadLimit(m)) if m.contains("Quota")
+        ));
+        assert!(matches!(
+            check_response(200, ERR_QUOTA),
+            Err(CoreError::UploadLimit(_))
+        ));
+        assert!(matches!(
+            check_response(200, ERR_AUTH),
+            Err(CoreError::AuthRequired)
+        ));
+        assert!(matches!(
+            check_response(400, ERR_AUTH),
+            Err(CoreError::AuthRequired)
+        ));
+        assert!(matches!(
+            check_response(200, CREATE_LIMIT),
+            Err(CoreError::UploadLimit(m)) if m.contains("daily upload limit")
+        ));
+        assert!(matches!(
+            check_response(503, r#"{"error":{"status":"UNAVAILABLE"}}"#),
+            Err(CoreError::Transient(_))
+        ));
+        assert!(matches!(
+            check_response(404, r#"{"error":{"status":"NOT_FOUND","message":"gone"}}"#),
+            Err(CoreError::NotFound(m)) if m == "gone"
+        ));
+    }
+
+    #[test]
+    fn signed_out_responses_require_auth() {
+        assert!(matches!(
+            check_response(200, SIGNED_OUT),
+            Err(CoreError::AuthRequired)
+        ));
+        assert!(matches!(
+            check_response(200, SIGNED_OUT_HTML),
+            Err(CoreError::AuthRequired)
+        ));
+        assert!(matches!(
+            check_response(302, SIGNED_OUT_HTML),
+            Err(CoreError::AuthRequired)
+        ));
+        assert!(check_response(200, r#"{"responseContext":{}}"#).is_ok());
     }
 }

@@ -1,0 +1,27 @@
+{
+  "videos": [
+    {
+      "videoId": "var1",
+      "title": null,
+      "privacy": "VIDEO_PRIVACY_UNLISTED",
+      "status": "VIDEO_STATUS_PROCESSED",
+      "draftStatus": "DRAFT_STATUS_NONE",
+      "lengthSeconds": "61.0",
+      "videoDurationMs": "61500",
+      "timePublishedSeconds": "1700000000",
+      "metrics": {"viewCount": "1234"},
+      "thumbnailDetails": {"thumbnails": [{"url": "https://i.ytimg.com/s.jpg", "width": "120"}, {"url": "https://i.ytimg.com/l.jpg", "width": "1280"}, "junk"]},
+      "videoResolutions": {"statusSd": "RESOLUTION_STATUS_DONE", "statusHd": "RESOLUTION_STATUS_DONE"},
+      "videoPrechecks": {"videoUploadChecksNotMonetized": {"checksSummary": {"status": "UPLOAD_CHECKS_DATA_SUMMARY_STATUS_COMPLETED"}}},
+      "processingProgress": {}
+    },
+    {
+      "videoId": "var2",
+      "status": "VIDEO_STATUS_FAILED",
+      "videoResolutions": null,
+      "metrics": "n/a",
+      "processingFailureReason": {"simpleText": "Processing abandoned"}
+    }
+  ],
+  "nextPageToken": ""
+}
