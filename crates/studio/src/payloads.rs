@@ -392,6 +392,8 @@ pub struct RawThumbDetails {
 pub struct RawMetrics {
     #[serde(deserialize_with = "lenient_u64")]
     pub view_count: Option<u64>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub external_view_count: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -463,7 +465,11 @@ impl RawVideo {
                 .filter(|s| *s > 0)
                 .or(self.time_created_seconds.filter(|s| *s > 0))
                 .map(|s| s as i64),
-            view_count: self.public_metrics.view_count.or(self.metrics.view_count),
+            view_count: self
+                .public_metrics
+                .external_view_count
+                .or(self.public_metrics.view_count)
+                .or(self.metrics.view_count),
             content_id: identity::parse_marker(&self.tags, &self.description),
             id: self.video_id,
             title: self.title,
