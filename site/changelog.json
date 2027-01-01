@@ -1,0 +1,14 @@
+[
+  {
+    "version": "0.1.0",
+    "date": "2027-01-01",
+    "sections": {
+      "Added": [
+        "Batch upload queue with crash-safe resume",
+        "Safe local cleanup after YouTube confirms processing",
+        "Folders for channel videos with optional playlist mirror",
+        "Details, thumbnail and visibility editor with bulk actions"
+      ]
+    }
+  }
+]

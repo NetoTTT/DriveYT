@@ -1,0 +1,61 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', '.github/workflows/pages.yml']
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: version.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json; then
+            echo "no published release, the site shows sample data"
+            exit 0
+          fi
+          jq '{
+            version: (.tag_name | ltrimstr("v")),
+            date: (.published_at | .[0:10]),
+            notes_url: .html_url,
+            assets: [.assets[]
+              | select(.name | test("\.(exe|msi|AppImage|deb|rpm|tar\.gz)$"))
+              | {
+                  os: (if (.name | test("\.(exe|msi)$")) then "windows" else "linux" end),
+                  arch: (if (.name | test("aarch64|arm64")) then "aarch64" else "x86_64" end),
+                  url: .browser_download_url,
+                  size: .size,
+                  sha256: ((.digest // "") | ltrimstr("sha256:"))
+                }]
+          }' release.json > site/version.json
+          cat site/version.json
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

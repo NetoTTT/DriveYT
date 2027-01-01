@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DriveYT: your YouTube channel as a video drive</title>
+<meta name="description" content="Open-source desktop app for Windows and Linux. Batch upload to YouTube through your own browser session, organize videos in folders, and edit details fast.">
+<meta name="theme-color" content="#e9dcc0">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wdth,wght@12..96,75..100,400..800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="bars" aria-hidden="true"></div>
+<header>
+  <div class="wrap">
+    <a class="logo" href="#top">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 6h11l3 4h14v18H2z" fill="#e8412c" stroke="#171410" stroke-width="2"/><path d="M13 14l8 5-8 5z" fill="#fff6e3"/></svg>
+      DriveYT
+    </a>
+    <nav aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="#how">How it works</a>
+      <a href="changelog.html">Changelog</a>
+      <a href="#faq">FAQ</a>
+      <a class="gh" data-repo href="#" aria-label="GitHub" title="GitHub"><svg viewBox="0 0 16 16" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+<section class="hero">
+  <div class="wrap">
+    <h1>Your channel<br>is a <span class="folder">drive.</span></h1>
+    <div class="cta">
+      <a class="btn red big" id="heroDownload" href="#download"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 20h16"/></svg><span id="heroLabel">Download for Windows</span></a>
+      <div class="os" role="tablist" aria-label="Choose your system"><button type="button" data-os="windows">Windows</button><button type="button" data-os="linux">Linux</button></div>
+      <p class="mono note"><span id="heroVersion">checking...</span> · <a href="#risks">read the risks</a></p>
+    </div>
+  </div>
+</section>
+
+<div class="mark" id="features"></div>
+<section class="drawer" data-i="0" style="--bg:var(--blue);--fg:#fff6e3;--i:0">
+  <span class="tab">/channel/features</span>
+  <div class="wrap">
+    <div class="head"><h2>Features</h2></div>
+    <div class="features">
+      <article class="feat"><span class="num mono">01</span><h3>Batch upload queue</h3><p>Add many videos at once. They upload one after another, automatically.</p></article>
+      <article class="feat"><span class="num mono">02</span><h3>Resumes after crashes</h3><p>The queue is saved to disk. An interrupted upload continues where it stopped.</p></article>
+      <article class="feat"><span class="num mono">03</span><h3>Safe local cleanup</h3><p>Optional. The local file is deleted only after YouTube confirms processing, after a grace period, into the recycle bin.</p></article>
+      <article class="feat"><span class="num mono">04</span><h3>Folders</h3><p>Organize channel videos into folders and move them around. Optionally mirror a folder to a playlist.</p></article>
+      <article class="feat"><span class="num mono">05</span><h3>Details editor</h3><p>Edit title, description, thumbnail and visibility, one video at a time or in bulk.</p></article>
+      <article class="feat"><span class="num mono">06</span><h3>No API quota</h3><p>Runs through your own signed-in browser session. YouTube's own upload limits still apply.</p></article>
+    </div>
+  </div>
+</section>
+
+<div class="mark" id="how"></div>
+<section class="drawer" data-i="1" style="--bg:var(--manila);--i:1">
+  <span class="tab">/how-it-works</span>
+  <div class="wrap">
+    <div class="head"><h2>Three steps,<br>then go outside.</h2></div>
+    <ol class="steps">
+      <li class="tape"><div class="label" style="--c:var(--red)"><span class="num">1</span><h3>Sign in, as yourself</h3><p>Sign in to YouTube in your own browser. DriveYT drives that session. No API keys, no cloud project, no quota.</p></div><div class="reels" aria-hidden="true"><i class="reel"></i><i class="reel"></i></div></li>
+      <li class="tape"><div class="label" style="--c:var(--blue)"><span class="num">2</span><h3>Drop in your videos</h3><p>Add files to the queue, pick a folder and visibility, and choose whether local copies should ever be cleaned up.</p></div><div class="reels" aria-hidden="true"><i class="reel"></i><i class="reel"></i></div></li>
+      <li class="tape"><div class="label" style="--c:var(--green)"><span class="num">3</span><h3>Let it run</h3><p>DriveYT uploads one after another, watches for processing confirmation, and keeps the queue safe if something falls over.</p></div><div class="reels" aria-hidden="true"><i class="reel"></i><i class="reel"></i></div></li>
+    </ol>
+  </div>
+</section>
+
+<div class="mark" id="download"></div>
+<section class="drawer" data-i="2" style="--bg:var(--paper-2);--i:2">
+  <span class="tab">/download</span>
+  <div class="wrap">
+    <div class="head"><h2>Download</h2><p class="mono" id="relInfo">Loading the latest release...</p></div>
+    <div class="sample" id="sampleVersion" hidden>Sample data: version.json could not be loaded.</div>
+    <div class="assets" id="assets"></div>
+    <noscript><p class="note"><a href="https://github.com/NetoTTT/DriveYT/releases">Download from the releases page.</a></p></noscript>
+  </div>
+</section>
+
+
+<div class="mark" id="contributors"></div>
+<section class="drawer" data-i="3" style="--bg:var(--green);--fg:#fff6e3;--i:3">
+  <span class="tab">/contributors</span>
+  <div class="wrap">
+    <div class="head"><h2>Names on<br>the spine.</h2><div><p><a class="btn" data-repo href="#">Contribute on GitHub</a></p></div></div>
+    <div class="sample" id="samplePeople" hidden>Placeholder people: contributors.json could not be loaded.</div>
+    <ul class="people" id="people"></ul>
+  </div>
+</section>
+
+<div class="mark" id="faq"></div>
+<section class="drawer" data-i="4" style="--bg:var(--paper-2);--i:4">
+  <span class="tab">/faq</span>
+  <div class="wrap">
+    <div class="head"><h2>FAQ</h2></div>
+    <div class="faq-grid">
+      <aside class="warn" id="risks">
+        <div>
+          <h3>Know the risks</h3>
+          <ul>
+            <li><b>Terms of Service.</b> Automated access may violate YouTube's terms.</li>
+            <li><b>Your account.</b> YouTube may limit or restrict it. Test on a secondary channel.</li>
+            <li><b>Breakage.</b> Studio changes can break features until an update.</li>
+            <li><b>Not a backup.</b> YouTube re-encodes video. Keep your originals.</li>
+          </ul>
+          <p class="mono" style="margin-top:12px">DriveYT is not affiliated with or endorsed by YouTube or Google. It is provided without warranty.</p>
+        </div>
+      </aside>
+      <div>
+        <details name="faq" open><summary>Is this an official YouTube tool?</summary><p>No. It is an independent open-source project that operates YouTube Studio through your signed-in browser session, much like a very patient person clicking through it.</p></details>
+        <details name="faq"><summary>Why not use the YouTube Data API?</summary><p>The API has daily quotas that make large batches impractical for most people. Driving Studio avoids API quota. It does not remove YouTube's own channel upload limits, which still apply.</p></details>
+        <details name="faq"><summary>What happens if it crashes mid-queue?</summary><p>The queue is persisted, so on the next launch DriveYT resumes it. Check Studio for a leftover draft from the interrupted video if something looks doubled.</p></details>
+        <details name="faq"><summary>When exactly is a local file deleted?</summary><p>Only if you turn the option on. It waits for YouTube to confirm processing, then for your grace period, then moves the file to the recycle bin or trash.</p></details>
+        <details name="faq"><summary>Do folders change anything on YouTube?</summary><p>Folders organize your videos inside DriveYT. Playlists on your channel are only touched if you choose to mirror a folder to one.</p></details>
+        <details name="faq"><summary>Is there a macOS or mobile version?</summary><p>Not at the moment. DriveYT targets Windows and Linux desktops.</p></details>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="big" aria-hidden="true">DriveYT</div>
+    <div class="row">
+      <p>Open source under the GNU GPL-3.0. YouTube is a trademark of Google LLC. This project is independent and unaffiliated.</p>
+      <a class="btn" data-repo href="#">View on GitHub</a>
+    </div>
+  </div>
+</footer>
+<div class="bars" aria-hidden="true"></div>
+
+<script src="app.js" defer></script>
+</body>
+</html>
