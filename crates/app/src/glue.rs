@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use driveyt_core::driver::VideoMetadata;
 use driveyt_core::models::{UploadState, Visibility};
+use driveyt_core::viewmodel::{self as vm, DropAction, date_text, visibility_at, visibility_index};
 use driveyt_core::{
     AppService, BulkReport, CoreResult, EnqueueOptions, JobEdit, PlaylistLink, ServiceEvent,
-    VideoListRequest, VideoSort,
+    VideoListRequest,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tokio::runtime::Handle;
@@ -97,19 +98,6 @@ fn chrome_launch(s: &Settings, default_profile: &Path) -> Result<ChromeLaunch, S
     Ok(ChromeLaunch::new(chrome, &s.debug_url, profile))
 }
 
-const VISIBILITIES: [Visibility; 3] = [
-    Visibility::Private,
-    Visibility::Unlisted,
-    Visibility::Public,
-];
-const SORTS: [VideoSort; 5] = [
-    VideoSort::PublishedDesc,
-    VideoSort::PublishedAsc,
-    VideoSort::TitleAsc,
-    VideoSort::TitleDesc,
-    VideoSort::ViewsDesc,
-];
-
 #[derive(Default)]
 struct UiState {
     request: VideoListRequest,
@@ -124,35 +112,12 @@ struct UiState {
     dropped_files: Vec<PathBuf>,
 }
 
-fn visibility_at(i: i32) -> Visibility {
-    VISIBILITIES.get(i as usize).copied().unwrap_or_default()
-}
-
-fn visibility_index(v: Visibility) -> i32 {
-    VISIBILITIES.iter().position(|x| *x == v).unwrap_or(0) as i32
-}
-
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
 }
 
 fn load_image(path: Option<&Path>) -> Option<slint::Image> {
     path.and_then(|p| slint::Image::load_from_path(p).ok())
-}
-
-fn date_text(ts: Option<i64>) -> String {
-    let Some(ts) = ts else { return String::new() };
-    let days = ts.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
 }
 
 struct Ctx {
@@ -375,22 +340,11 @@ impl Ctx {
         let Some(w) = self.ui() else { return };
         let s = self.state.borrow();
         w.set_selection_count(s.checked.len() as i32);
-        w.set_page_all_checked(
-            !s.page_ids.is_empty() && s.page_ids.iter().all(|id| s.checked.contains(id)),
-        );
+        w.set_page_all_checked(vm::page_all_checked(&s.page_ids, &s.checked));
     }
 
     fn set_checked(&self, ids: &[String], on: bool) {
-        {
-            let mut s = self.state.borrow_mut();
-            for id in ids {
-                if on {
-                    s.checked.insert(id.clone());
-                } else {
-                    s.checked.remove(id);
-                }
-            }
-        }
+        vm::apply_checked(&mut self.state.borrow_mut().checked, ids, on);
         if let Some(w) = self.ui() {
             let videos = w.get_videos();
             for i in 0..slint::Model::row_count(&videos) {
@@ -411,7 +365,7 @@ impl Ctx {
     }
 
     fn folder_at(&self, index: i32) -> Option<i64> {
-        self.state.borrow().folder_ids.get(index as usize).copied()
+        vm::folder_at(&self.state.borrow().folder_ids, index)
     }
 
     /// Runs a bulk call; on completion unchecks the videos that succeeded.
@@ -490,10 +444,7 @@ impl Ctx {
                 can_edit: j.can_edit,
                 description: j.description.into(),
                 visibility_index: visibility_index(j.visibility),
-                folder_index: j
-                    .folder_id
-                    .and_then(|f| folder_ids.iter().position(|x| *x == f))
-                    .map_or(0, |i| i as i32 + 1),
+                folder_index: vm::job_folder_index(&folder_ids, j.folder_id),
                 id: j.id as i32,
                 title: j.title.into(),
                 state: j.state.as_str().into(),
@@ -518,12 +469,8 @@ impl Ctx {
             return;
         };
         let kept: BTreeSet<String> = kept.into_iter().collect();
-        let mut s = self.state.borrow_mut();
-        s.checked.retain(|id| kept.contains(id));
-        if s.selected.as_ref().is_some_and(|id| !kept.contains(id)) {
-            s.selected = None;
-        }
-        s.drag_ids.retain(|id| kept.contains(id));
+        let s = &mut *self.state.borrow_mut();
+        vm::prune_selection(&kept, &mut s.checked, &mut s.selected, &mut s.drag_ids);
     }
 
     fn handle(&self, ev: ServiceEvent) {
@@ -567,7 +514,7 @@ impl Ctx {
         let files = std::mem::take(&mut self.state.borrow_mut().dropped_files);
         let Some(w) = self.ui() else { return };
         w.set_file_hover(false);
-        let recursive = files.iter().any(|p| p.is_dir());
+        let recursive = vm::batch_is_recursive(&files, Path::is_dir);
         self.enqueue(
             files,
             w.get_upload_visibility(),
@@ -623,11 +570,7 @@ fn install_file_drop(window: &MainWindow) {
                 }
             }),
             WindowEvent::DroppedFile(path) => with_ctx(|c| {
-                let first = {
-                    let mut s = c.state.borrow_mut();
-                    s.dropped_files.push(path.clone());
-                    s.dropped_files.len() == 1
-                };
+                let first = vm::push_dropped(&mut c.state.borrow_mut().dropped_files, path.clone());
                 if first {
                     slint::Timer::single_shot(Duration::from_millis(50), || {
                         with_ctx(|c| c.flush_dropped_files())
@@ -912,8 +855,8 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
                 let mut s = c.state.borrow_mut();
                 let text = text.trim();
                 s.request.filter.search = (!text.is_empty()).then(|| text.to_string());
-                s.request.filter.visibility = (vis > 0).then(|| visibility_at(vis - 1));
-                s.request.sort = SORTS.get(sort as usize).copied().unwrap_or_default();
+                s.request.filter.visibility = vm::visibility_filter_at(vis);
+                s.request.sort = vm::sort_at(sort);
                 s.request.page = 0;
             }
             c.load_videos();
@@ -921,7 +864,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
     });
     window.on_page_requested(|p| {
         with_ctx(|c| {
-            c.state.borrow_mut().request.page = p.max(0) as u32;
+            c.state.borrow_mut().request.page = vm::clamp_page(p);
             c.load_videos();
         })
     });
@@ -929,11 +872,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
     window.on_drag_video(|id| {
         with_ctx(|c| {
             let mut s = c.state.borrow_mut();
-            s.drag_ids = if s.checked.contains(id.as_str()) {
-                s.checked.iter().cloned().collect()
-            } else {
-                vec![id.to_string()]
-            };
+            s.drag_ids = vm::drag_ids_for(&s.checked, id.as_str());
         })
     });
     window.on_drop_on_folder(|folder, copy| {
@@ -942,22 +881,17 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
                 let mut s = c.state.borrow_mut();
                 (std::mem::take(&mut s.drag_ids), s.request.filter.folder_id)
             };
-            if ids.is_empty() || folder < 0 {
+            let Some(action) = vm::drop_action(!ids.is_empty(), folder, from, copy) else {
                 return;
-            }
-            let to = folder as i64;
-            if from == Some(to) {
-                return;
-            }
+            };
             let svc = c.service.clone();
-            if copy || from.is_none() {
-                c.spawn_bulk("Add to folder", async move {
+            match action {
+                DropAction::Add { to } => c.spawn_bulk("Add to folder", async move {
                     svc.bulk_add_to_folder(to, &ids).await
-                });
-            } else {
-                c.spawn_bulk("Move to folder", async move {
-                    svc.bulk_move_to_folder(&ids, from, to).await
-                });
+                }),
+                DropAction::Move { from, to } => c.spawn_bulk("Move to folder", async move {
+                    svc.bulk_move_to_folder(&ids, Some(from), to).await
+                }),
             }
         })
     });
@@ -986,9 +920,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
     });
     window.on_save_job(|id, title, description, vis, folder| {
         with_ctx(|c| {
-            let folder_id = usize::try_from(folder - 1)
-                .ok()
-                .and_then(|i| c.state.borrow().folder_ids.get(i).copied());
+            let folder_id = vm::job_folder_at(&c.state.borrow().folder_ids, folder);
             let edit = JobEdit {
                 title: Some(title.into()),
                 description: Some(description.into()),

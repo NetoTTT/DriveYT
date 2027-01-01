@@ -11,6 +11,7 @@ pub mod settings;
 pub mod store;
 pub mod thumbnails;
 pub mod verification;
+pub mod viewmodel;
 
 pub use deletion::{DeleteDecision, DeletionPolicy};
 pub use driver::{MockDriver, StudioDriver};
