@@ -10,6 +10,14 @@ pub enum CoreError {
     Invalid(String),
     #[error("storage error: {0}")]
     Storage(#[from] rusqlite::Error),
+    #[error("sign-in required")]
+    AuthRequired,
+    #[error("upload limit reached: {0}")]
+    UploadLimit(String),
+    #[error("transient: {0}")]
+    Transient(String),
+    #[error("io error: {0}")]
+    Io(String),
     #[error("not implemented")]
     NotImplemented,
 }

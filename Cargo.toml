@@ -11,3 +11,4 @@ license = "GPL-3.0-only"
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+futures = "0.3"

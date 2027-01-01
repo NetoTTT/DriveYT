@@ -62,23 +62,37 @@ pub struct Folder {
 pub enum UploadState {
     Queued,
     Uploading,
+    Created,
+    MetadataSet,
     Processing,
-    Done,
+    Verified,
+    LocalDeleted,
     Failed,
+    BlockedAuth,
+    BlockedLimit,
     Cancelled,
 }
 str_enum!(UploadState {
     Queued => "queued",
     Uploading => "uploading",
+    Created => "created",
+    MetadataSet => "metadata_set",
     Processing => "processing",
-    Done => "done",
+    Verified => "verified",
+    LocalDeleted => "local_deleted",
     Failed => "failed",
+    BlockedAuth => "blocked_auth",
+    BlockedLimit => "blocked_limit",
     Cancelled => "cancelled",
 });
 
 impl UploadState {
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+        matches!(self, Self::LocalDeleted | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, Self::BlockedAuth | Self::BlockedLimit)
     }
 }
 
@@ -97,8 +111,26 @@ pub struct UploadJob {
     pub local_deleted: bool,
     pub attempts: u32,
     pub error: Option<String>,
+    pub file_size: Option<u64>,
+    pub upload_offset: u64,
+    pub upload_session: Option<String>,
+    pub next_attempt_at: Timestamp,
+    pub resume_state: Option<UploadState>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+impl UploadJob {
+    pub fn is_finished(&self) -> bool {
+        self.state.is_terminal() || (self.state == UploadState::Verified && !self.delete_local_after)
+    }
+
+    pub fn progress(&self) -> f32 {
+        match self.file_size {
+            Some(total) if total > 0 => (self.upload_offset as f32 / total as f32).min(1.0),
+            _ => 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -130,10 +162,13 @@ mod tests {
         for v in [Visibility::Private, Visibility::Unlisted, Visibility::Public] {
             assert_eq!(Visibility::parse(v.as_str()), Some(v));
         }
-        for s in [UploadState::Queued, UploadState::Done, UploadState::Cancelled] {
+        for s in [UploadState::Queued, UploadState::LocalDeleted, UploadState::Cancelled] {
             assert_eq!(UploadState::parse(s.as_str()), Some(s));
         }
         assert!(UploadState::Failed.is_terminal());
         assert!(!UploadState::Processing.is_terminal());
+        for s in ["metadata_set", "local_deleted", "blocked_auth", "blocked_limit"] {
+            assert_eq!(UploadState::parse(s).unwrap().as_str(), s);
+        }
     }
 }

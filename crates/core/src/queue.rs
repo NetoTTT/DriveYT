@@ -1,1 +1,743 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
+use futures::future::join_all;
+
+use crate::driver::{StudioDriver, UploadRequest, VideoMetadata};
+use crate::error::{CoreError, CoreResult};
+use crate::models::{JobId, ProfileId, Timestamp, UploadJob, UploadState};
+use crate::store::{self, Store};
+use crate::verification::{Verdict, classify};
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+
+#[derive(Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        store::now()
+    }
+}
+
+pub trait LocalFs: Send + Sync {
+    fn file_size(&self, path: &str) -> CoreResult<u64>;
+    fn delete(&self, path: &str) -> CoreResult<()>;
+}
+
+#[derive(Debug, Default)]
+pub struct RealFs;
+
+impl LocalFs for RealFs {
+    fn file_size(&self, path: &str) -> CoreResult<u64> {
+        std::fs::metadata(path).map(|m| m.len()).map_err(|e| CoreError::Io(format!("{path}: {e}")))
+    }
+
+    fn delete(&self, path: &str) -> CoreResult<()> {
+        std::fs::remove_file(path).map_err(|e| CoreError::Io(format!("{path}: {e}")))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueConfig {
+    pub max_concurrent: usize,
+    pub max_attempts: u32,
+    pub backoff_base_secs: i64,
+    pub backoff_max_secs: i64,
+    pub poll_interval_secs: i64,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self { max_concurrent: 2, max_attempts: 5, backoff_base_secs: 10, backoff_max_secs: 900, poll_interval_secs: 30 }
+    }
+}
+
+impl QueueConfig {
+    pub fn backoff(&self, attempts: u32) -> i64 {
+        let exp = attempts.saturating_sub(1).min(20);
+        self.backoff_base_secs.saturating_mul(1i64 << exp).min(self.backoff_max_secs)
+    }
+}
+
+enum Step {
+    Continue,
+    Wait(Timestamp),
+    Done,
+}
+
+pub struct UploadQueue {
+    profile: ProfileId,
+    store: Arc<Mutex<Store>>,
+    driver: Arc<dyn StudioDriver>,
+    fs: Arc<dyn LocalFs>,
+    clock: Arc<dyn Clock>,
+    config: QueueConfig,
+    in_flight: Mutex<HashSet<JobId>>,
+}
+
+impl UploadQueue {
+    pub fn new(
+        profile: ProfileId,
+        store: Arc<Mutex<Store>>,
+        driver: Arc<dyn StudioDriver>,
+        fs: Arc<dyn LocalFs>,
+        clock: Arc<dyn Clock>,
+        config: QueueConfig,
+    ) -> Self {
+        Self { profile, store, driver, fs, clock, config, in_flight: Mutex::default() }
+    }
+
+    pub fn config(&self) -> &QueueConfig {
+        &self.config
+    }
+
+    fn with_store<T>(&self, f: impl FnOnce(&Store) -> CoreResult<T>) -> CoreResult<T> {
+        let guard = self.store.lock().map_err(|_| CoreError::Invalid("store poisoned".into()))?;
+        f(&guard)
+    }
+
+    fn save(&self, job: &mut UploadJob) -> CoreResult<()> {
+        *job = self.with_store(|s| s.update_job(job))?;
+        Ok(())
+    }
+
+    fn event(&self, job: JobId, kind: &str, msg: &str) -> CoreResult<()> {
+        self.with_store(|s| s.add_job_event(job, kind, msg).map(|_| ()))
+    }
+
+    fn is_runnable(&self, job: &UploadJob, now: Timestamp) -> bool {
+        !job.is_finished() && !job.state.is_blocked() && job.next_attempt_at <= now
+    }
+
+    /// Jobs that a tick would start right now, respecting the concurrency limit.
+    pub fn runnable_jobs(&self) -> CoreResult<Vec<UploadJob>> {
+        let now = self.clock.now();
+        let busy = self.in_flight.lock().unwrap().clone();
+        let free = self.config.max_concurrent.saturating_sub(busy.len());
+        let jobs = self.with_store(|s| s.list_jobs(self.profile, None))?;
+        Ok(jobs
+            .into_iter()
+            .filter(|j| !busy.contains(&j.id) && self.is_runnable(j, now))
+            .take(free)
+            .collect())
+    }
+
+    /// Advances up to `max_concurrent` jobs until each one finishes, blocks or has to wait.
+    pub async fn tick(&self) -> CoreResult<usize> {
+        let jobs = self.runnable_jobs()?;
+        {
+            let mut busy = self.in_flight.lock().unwrap();
+            for j in &jobs {
+                busy.insert(j.id);
+            }
+        }
+        let results = join_all(jobs.iter().map(|j| self.run_job(j.id))).await;
+        {
+            let mut busy = self.in_flight.lock().unwrap();
+            for j in &jobs {
+                busy.remove(&j.id);
+            }
+        }
+        results.into_iter().collect::<CoreResult<Vec<_>>>()?;
+        Ok(jobs.len())
+    }
+
+    /// Next time any waiting job becomes runnable, if any.
+    pub fn next_wakeup(&self) -> CoreResult<Option<Timestamp>> {
+        let jobs = self.with_store(|s| s.list_jobs(self.profile, None))?;
+        Ok(jobs
+            .iter()
+            .filter(|j| !j.is_finished() && !j.state.is_blocked())
+            .map(|j| j.next_attempt_at)
+            .min())
+    }
+
+    async fn run_job(&self, id: JobId) -> CoreResult<()> {
+        loop {
+            let mut job = self.with_store(|s| s.get_job(id))?;
+            if !self.is_runnable(&job, self.clock.now()) {
+                return Ok(());
+            }
+            let before = job.state;
+            match self.step(&mut job).await {
+                Ok(Step::Continue) => {
+                    job.attempts = 0;
+                    job.error = None;
+                    self.save(&mut job)?;
+                    if job.state != before {
+                        self.event(id, "state", job.state.as_str())?;
+                    }
+                }
+                Ok(Step::Wait(at)) => {
+                    job.next_attempt_at = at;
+                    self.save(&mut job)?;
+                    return Ok(());
+                }
+                Ok(Step::Done) => {
+                    self.save(&mut job)?;
+                    return Ok(());
+                }
+                Err(CoreError::Storage(e)) => return Err(CoreError::Storage(e)),
+                Err(e) => {
+                    self.fail(&mut job, e)?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn fail(&self, job: &mut UploadJob, err: CoreError) -> CoreResult<()> {
+        let msg = err.to_string();
+        let now = self.clock.now();
+        match err {
+            CoreError::AuthRequired | CoreError::UploadLimit(_) => {
+                job.resume_state = Some(job.state);
+                job.state =
+                    if matches!(err, CoreError::AuthRequired) { UploadState::BlockedAuth } else { UploadState::BlockedLimit };
+            }
+            CoreError::Transient(_) | CoreError::Driver(_) | CoreError::Io(_) | CoreError::NotFound(_) => {
+                job.attempts += 1;
+                if job.attempts >= self.config.max_attempts {
+                    job.resume_state = Some(job.state);
+                    job.state = UploadState::Failed;
+                } else {
+                    job.next_attempt_at = now + self.config.backoff(job.attempts);
+                }
+            }
+            _ => {
+                job.resume_state = Some(job.state);
+                job.state = UploadState::Failed;
+            }
+        }
+        job.error = Some(msg.clone());
+        self.save(job)?;
+        self.event(job.id, "error", &msg)?;
+        if job.state.is_blocked() || job.state == UploadState::Failed {
+            self.event(job.id, "state", job.state.as_str())?;
+        }
+        Ok(())
+    }
+
+    async fn step(&self, job: &mut UploadJob) -> CoreResult<Step> {
+        match job.state {
+            UploadState::Queued => {
+                let size = self
+                    .fs
+                    .file_size(&job.path)
+                    .map_err(|e| CoreError::Invalid(format!("cannot read local file: {e}")))?;
+                if size == 0 {
+                    return Err(CoreError::Invalid("local file is empty".into()));
+                }
+                let req = UploadRequest { path: job.path.clone(), file_size: size, title: job.title.clone() };
+                let session = self.driver.start_upload(&req).await?;
+                job.file_size = Some(size);
+                job.upload_offset = 0;
+                job.upload_session = Some(session);
+                job.state = UploadState::Uploading;
+                Ok(Step::Continue)
+            }
+            UploadState::Uploading => self.upload(job).await,
+            UploadState::Created => {
+                let id = job.video_id.clone().ok_or_else(|| CoreError::Invalid("created job has no video id".into()))?;
+                let meta = VideoMetadata {
+                    title: job.title.clone(),
+                    description: job.description.clone(),
+                    visibility: job.visibility,
+                };
+                self.driver.set_metadata(&id, &meta).await?;
+                job.state = UploadState::MetadataSet;
+                Ok(Step::Continue)
+            }
+            UploadState::MetadataSet => {
+                job.state = UploadState::Processing;
+                Ok(Step::Continue)
+            }
+            UploadState::Processing => {
+                let id = job.video_id.clone().ok_or_else(|| CoreError::Invalid("processing job has no video id".into()))?;
+                let info = self.driver.processing_status(&id).await?;
+                match classify(&info) {
+                    Verdict::Verified => {
+                        job.state = UploadState::Verified;
+                        Ok(Step::Continue)
+                    }
+                    Verdict::Pending => Ok(Step::Wait(self.clock.now() + self.config.poll_interval_secs)),
+                    Verdict::Failed(reason) => Err(CoreError::Invalid(format!("processing failed: {reason}"))),
+                }
+            }
+            UploadState::Verified if job.delete_local_after && !job.local_deleted => {
+                self.fs.delete(&job.path)?;
+                job.local_deleted = true;
+                job.state = UploadState::LocalDeleted;
+                Ok(Step::Continue)
+            }
+            _ => Ok(Step::Done),
+        }
+    }
+
+    async fn upload(&self, job: &mut UploadJob) -> CoreResult<Step> {
+        let Some(session) = job.upload_session.clone() else {
+            job.state = UploadState::Queued;
+            return Ok(Step::Continue);
+        };
+        let total = job.file_size.unwrap_or(0);
+        let mut progress = match self.driver.query_upload(&session).await {
+            Ok(p) => p,
+            Err(CoreError::NotFound(_)) => {
+                self.event(job.id, "session_expired", &session)?;
+                job.upload_session = None;
+                job.upload_offset = 0;
+                job.state = UploadState::Queued;
+                return Ok(Step::Continue);
+            }
+            Err(e) => return Err(e),
+        };
+        loop {
+            if progress.offset != job.upload_offset {
+                job.upload_offset = progress.offset;
+                self.save(job)?;
+            }
+            if let Some(id) = progress.video_id {
+                job.video_id = Some(id);
+                job.upload_offset = total.max(progress.offset);
+                job.state = UploadState::Created;
+                return Ok(Step::Continue);
+            }
+            progress = self.driver.upload_chunk(&session, &job.path, job.upload_offset, total).await?;
+        }
+    }
+
+    pub fn unblock(&self, state: UploadState) -> CoreResult<usize> {
+        let jobs = self.with_store(|s| s.list_jobs(self.profile, Some(state)))?;
+        for mut j in jobs.iter().cloned() {
+            j.state = j.resume_state.take().unwrap_or(UploadState::Queued);
+            j.next_attempt_at = 0;
+            j.attempts = 0;
+            j.error = None;
+            self.save(&mut j)?;
+            self.event(j.id, "state", j.state.as_str())?;
+        }
+        Ok(jobs.len())
+    }
+
+    pub fn retry(&self, id: JobId) -> CoreResult<()> {
+        let mut j = self.with_store(|s| s.get_job(id))?;
+        if !matches!(j.state, UploadState::Failed | UploadState::BlockedAuth | UploadState::BlockedLimit) {
+            return Err(CoreError::Invalid(format!("job {id} is not failed or blocked")));
+        }
+        j.state = match j.resume_state.take() {
+            Some(s) if !s.is_terminal() && !s.is_blocked() => s,
+            _ => UploadState::Queued,
+        };
+        j.attempts = 0;
+        j.next_attempt_at = 0;
+        j.error = None;
+        self.save(&mut j)?;
+        self.event(id, "state", j.state.as_str())
+    }
+
+    pub fn cancel(&self, id: JobId) -> CoreResult<()> {
+        let mut j = self.with_store(|s| s.get_job(id))?;
+        if j.is_finished() {
+            return Err(CoreError::Invalid(format!("job {id} already finished")));
+        }
+        if j.video_id.is_some() {
+            return Err(CoreError::Invalid(format!("job {id} already created a video")));
+        }
+        j.state = UploadState::Cancelled;
+        self.save(&mut j)?;
+        self.event(id, "state", j.state.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::{MockDriver, MockFailure, MockOp};
+    use crate::models::{NewUploadJob, Visibility};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    #[derive(Default)]
+    struct TestClock(AtomicI64);
+    impl Clock for TestClock {
+        fn now(&self) -> Timestamp {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    impl TestClock {
+        fn advance(&self, s: i64) {
+            self.0.fetch_add(s, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct MemFs(Mutex<HashMap<String, u64>>);
+    impl MemFs {
+        fn with(files: &[(&str, u64)]) -> Self {
+            Self(Mutex::new(files.iter().map(|(p, s)| (p.to_string(), *s)).collect()))
+        }
+        fn exists(&self, p: &str) -> bool {
+            self.0.lock().unwrap().contains_key(p)
+        }
+    }
+    impl LocalFs for MemFs {
+        fn file_size(&self, path: &str) -> CoreResult<u64> {
+            self.0.lock().unwrap().get(path).copied().ok_or_else(|| CoreError::NotFound(path.into()))
+        }
+        fn delete(&self, path: &str) -> CoreResult<()> {
+            self.0.lock().unwrap().remove(path).map(|_| ()).ok_or_else(|| CoreError::Io(path.into()))
+        }
+    }
+
+    struct Env {
+        store: Arc<Mutex<Store>>,
+        driver: Arc<MockDriver>,
+        fs: Arc<MemFs>,
+        clock: Arc<TestClock>,
+        profile: ProfileId,
+    }
+
+    impl Env {
+        fn new(driver: MockDriver, files: &[(&str, u64)]) -> Self {
+            let store = Store::open_in_memory().unwrap();
+            let profile = store.create_profile("main", None).unwrap().id;
+            Self {
+                store: Arc::new(Mutex::new(store)),
+                driver: Arc::new(driver),
+                fs: Arc::new(MemFs::with(files)),
+                clock: Arc::new(TestClock::default()),
+                profile,
+            }
+        }
+
+        fn queue(&self, config: QueueConfig) -> UploadQueue {
+            UploadQueue::new(
+                self.profile,
+                self.store.clone(),
+                self.driver.clone(),
+                self.fs.clone(),
+                self.clock.clone(),
+                config,
+            )
+        }
+
+        fn add(&self, path: &str, delete: bool) -> JobId {
+            self.store
+                .lock()
+                .unwrap()
+                .create_job(&NewUploadJob {
+                    profile_id: self.profile,
+                    path: path.into(),
+                    title: format!("t {path}"),
+                    description: "d".into(),
+                    visibility: Visibility::Unlisted,
+                    folder_id: None,
+                    delete_local_after: delete,
+                })
+                .unwrap()
+                .id
+        }
+
+        fn job(&self, id: JobId) -> UploadJob {
+            self.store.lock().unwrap().get_job(id).unwrap()
+        }
+    }
+
+    fn block<F: std::future::Future>(f: F) -> F::Output {
+        futures::executor::block_on(f)
+    }
+
+    #[test]
+    fn full_lifecycle_deletes_local_after_verification() {
+        let env = Env::new(MockDriver::default().with_polls(2), &[("a.mp4", 10)]);
+        let q = env.queue(QueueConfig::default());
+        let id = env.add("a.mp4", true);
+
+        block(q.tick()).unwrap();
+        let j = env.job(id);
+        assert_eq!(j.state, UploadState::Processing);
+        assert_eq!(j.upload_offset, 10);
+        assert_eq!(j.progress(), 1.0);
+        assert!(env.fs.exists("a.mp4"));
+        let vid = j.video_id.clone().unwrap();
+        assert_eq!(env.driver.metadata_of(&vid).unwrap().visibility, Visibility::Unlisted);
+
+        assert_eq!(block(q.tick()).unwrap(), 0);
+        for _ in 0..2 {
+            env.clock.advance(q.config().poll_interval_secs);
+            block(q.tick()).unwrap();
+        }
+        let j = env.job(id);
+        assert_eq!(j.state, UploadState::LocalDeleted);
+        assert!(j.local_deleted && j.is_finished());
+        assert!(!env.fs.exists("a.mp4"));
+
+        let events: Vec<_> = env
+            .store
+            .lock()
+            .unwrap()
+            .list_job_events(id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "state")
+            .map(|e| e.message)
+            .collect();
+        assert_eq!(
+            events,
+            ["uploading", "created", "metadata_set", "processing", "verified", "local_deleted"]
+        );
+    }
+
+    #[test]
+    fn keeps_local_file_when_not_requested() {
+        let env = Env::new(MockDriver::default(), &[("a.mp4", 5)]);
+        let q = env.queue(QueueConfig::default());
+        let id = env.add("a.mp4", false);
+        block(q.tick()).unwrap();
+        let j = env.job(id);
+        assert_eq!(j.state, UploadState::Verified);
+        assert!(j.is_finished());
+        assert!(env.fs.exists("a.mp4"));
+    }
+
+    #[test]
+    fn processing_failure_never_deletes_local() {
+        let env = Env::new(MockDriver::default().with_polls(1), &[("a.mp4", 5)]);
+        let q = env.queue(QueueConfig::default());
+        let id = env.add("a.mp4", true);
+        block(q.tick()).unwrap();
+        env.driver.set_final_status(env.job(id).video_id.as_deref().unwrap(), "VIDEO_STATUS_REJECTED");
+        env.clock.advance(60);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(id).state, UploadState::Failed);
+        assert!(env.fs.exists("a.mp4"));
+    }
+
+    #[test]
+    fn concurrency_limit_is_respected() {
+        let env = Env::new(
+            MockDriver::default().with_polls(5),
+            &[("a", 4), ("b", 4), ("c", 4)],
+        );
+        let q = env.queue(QueueConfig { max_concurrent: 2, ..Default::default() });
+        let ids = [env.add("a", false), env.add("b", false), env.add("c", false)];
+        assert_eq!(q.runnable_jobs().unwrap().len(), 2);
+        assert_eq!(block(q.tick()).unwrap(), 2);
+        assert_eq!(env.job(ids[0]).state, UploadState::Processing);
+        assert_eq!(env.job(ids[1]).state, UploadState::Processing);
+        assert_eq!(env.job(ids[2]).state, UploadState::Queued);
+        assert_eq!(block(q.tick()).unwrap(), 1);
+        assert_eq!(env.job(ids[2]).state, UploadState::Processing);
+    }
+
+    #[test]
+    fn transient_errors_back_off_then_fail() {
+        let env = Env::new(MockDriver::default(), &[("a", 4)]);
+        let cfg = QueueConfig { max_attempts: 3, backoff_base_secs: 10, ..Default::default() };
+        let q = env.queue(cfg.clone());
+        let id = env.add("a", false);
+        for _ in 0..3 {
+            env.driver.fail_next(MockOp::Start, MockFailure::Transient);
+        }
+        block(q.tick()).unwrap();
+        let j = env.job(id);
+        assert_eq!((j.state, j.attempts, j.next_attempt_at), (UploadState::Queued, 1, 10));
+        assert_eq!(block(q.tick()).unwrap(), 0);
+        env.clock.advance(10);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(id).next_attempt_at, 30);
+        env.clock.advance(20);
+        block(q.tick()).unwrap();
+        let j = env.job(id);
+        assert_eq!(j.state, UploadState::Failed);
+        assert!(j.error.is_some());
+
+        q.retry(id).unwrap();
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(id).state, UploadState::Verified);
+        assert_eq!(cfg.backoff(30), cfg.backoff_max_secs);
+    }
+
+    #[test]
+    fn transient_chunk_error_resets_after_progress() {
+        let env = Env::new(MockDriver::default(), &[("a", 12)]);
+        let q = env.queue(QueueConfig::default());
+        let id = env.add("a", false);
+        env.driver.fail_next(MockOp::Chunk, MockFailure::Transient);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(id).attempts, 1);
+        env.clock.advance(1000);
+        block(q.tick()).unwrap();
+        let j = env.job(id);
+        assert_eq!((j.state, j.attempts), (UploadState::Verified, 0));
+    }
+
+    #[test]
+    fn auth_and_limit_block_until_unblocked() {
+        let env = Env::new(MockDriver::default(), &[("a", 8), ("b", 8)]);
+        let q = env.queue(QueueConfig::default());
+        let a = env.add("a", false);
+        let b = env.add("b", false);
+        env.driver.fail_next(MockOp::Metadata, MockFailure::Auth);
+        env.driver.fail_next(MockOp::Start, MockFailure::Limit);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(a).state, UploadState::BlockedAuth);
+        assert_eq!(env.job(a).resume_state, Some(UploadState::Created));
+        assert_eq!(env.job(b).state, UploadState::BlockedLimit);
+        assert_eq!(block(q.tick()).unwrap(), 0);
+
+        assert_eq!(q.unblock(UploadState::BlockedAuth).unwrap(), 1);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(a).state, UploadState::Verified);
+        assert_eq!(env.driver.calls(MockOp::Start), 2);
+        assert_eq!(env.job(b).state, UploadState::BlockedLimit);
+
+        q.retry(b).unwrap();
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(b).state, UploadState::Verified);
+    }
+
+    #[test]
+    fn missing_file_fails_without_upload() {
+        let env = Env::new(MockDriver::default(), &[]);
+        let q = env.queue(QueueConfig::default());
+        let id = env.add("gone.mp4", true);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(id).state, UploadState::Failed);
+        assert_eq!(env.driver.session_count(), 0);
+    }
+
+    #[test]
+    fn cancel_only_before_video_exists() {
+        let env = Env::new(MockDriver::default(), &[("a", 4), ("b", 4)]);
+        let q = env.queue(QueueConfig::default());
+        let a = env.add("a", false);
+        let b = env.add("b", false);
+        q.cancel(a).unwrap();
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(a).state, UploadState::Cancelled);
+        assert!(q.cancel(b).is_err());
+    }
+
+    #[test]
+    fn crash_mid_upload_resumes_from_server_offset() {
+        let env = Env::new(MockDriver::default().with_chunk_size(4), &[("a", 20)]);
+        let id = env.add("a", true);
+        {
+            let q = env.queue(QueueConfig::default());
+            env.driver.fail_next(MockOp::Chunk, MockFailure::Transient);
+            block(q.tick()).unwrap();
+        }
+        let j = env.job(id);
+        assert_eq!(j.state, UploadState::Uploading);
+        let session = j.upload_session.clone().unwrap();
+        env.driver.advance_session(&session, 8);
+
+        let q = env.queue(QueueConfig::default());
+        env.clock.advance(3600);
+        block(q.tick()).unwrap();
+        let j = env.job(id);
+        assert_eq!(j.state, UploadState::LocalDeleted);
+        assert_eq!(env.driver.session_count(), 1);
+        assert_eq!(env.driver.calls(MockOp::Chunk), 1 + 3);
+    }
+
+    #[test]
+    fn crash_after_upload_completed_recovers_video_id() {
+        let env = Env::new(MockDriver::default(), &[("a", 8)]);
+        let id = env.add("a", false);
+        {
+            let q = env.queue(QueueConfig::default());
+            env.driver.fail_next(MockOp::Chunk, MockFailure::Transient);
+            block(q.tick()).unwrap();
+        }
+        let session = env.job(id).upload_session.unwrap();
+        env.driver.advance_session(&session, 8);
+
+        let q = env.queue(QueueConfig::default());
+        env.clock.advance(3600);
+        block(q.tick()).unwrap();
+        let j = env.job(id);
+        assert_eq!(j.state, UploadState::Verified);
+        assert!(j.video_id.is_some());
+        assert_eq!(env.driver.calls(MockOp::Chunk), 1);
+    }
+
+    #[test]
+    fn expired_session_restarts_upload() {
+        let env = Env::new(MockDriver::default(), &[("a", 8)]);
+        let id = env.add("a", false);
+        let q = env.queue(QueueConfig::default());
+        env.driver.fail_next(MockOp::Chunk, MockFailure::Transient);
+        block(q.tick()).unwrap();
+        env.driver.expire_session(&env.job(id).upload_session.unwrap());
+        env.clock.advance(3600);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(id).state, UploadState::Verified);
+        assert_eq!(env.driver.calls(MockOp::Start), 2);
+    }
+
+    #[test]
+    fn crash_before_local_delete_deletes_on_resume() {
+        let env = Env::new(MockDriver::default(), &[("a", 4)]);
+        let id = env.add("a", true);
+        {
+            let mut j = env.job(id);
+            j.state = UploadState::Verified;
+            j.video_id = Some("vidX".into());
+            env.store.lock().unwrap().update_job(&j).unwrap();
+        }
+        let q = env.queue(QueueConfig::default());
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(id).state, UploadState::LocalDeleted);
+        assert!(!env.fs.exists("a"));
+    }
+
+    #[test]
+    fn persisted_store_survives_reopen() {
+        let path = std::env::temp_dir().join(format!("driveyt-queue-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let driver = Arc::new(MockDriver::default().with_polls(1));
+        let fs = Arc::new(MemFs::with(&[("a", 6)]));
+        let clock = Arc::new(TestClock::default());
+        let (profile, id) = {
+            let s = Store::open(&path).unwrap();
+            let p = s.create_profile("p", None).unwrap().id;
+            let j = s
+                .create_job(&NewUploadJob {
+                    profile_id: p,
+                    path: "a".into(),
+                    title: "t".into(),
+                    description: String::new(),
+                    visibility: Visibility::Private,
+                    folder_id: None,
+                    delete_local_after: true,
+                })
+                .unwrap();
+            let q = UploadQueue::new(
+                p,
+                Arc::new(Mutex::new(s)),
+                driver.clone(),
+                fs.clone(),
+                clock.clone(),
+                QueueConfig::default(),
+            );
+            block(q.tick()).unwrap();
+            (p, j.id)
+        };
+        let store = Arc::new(Mutex::new(Store::open(&path).unwrap()));
+        assert_eq!(store.lock().unwrap().get_job(id).unwrap().state, UploadState::Processing);
+        let q = UploadQueue::new(profile, store.clone(), driver, fs.clone(), clock.clone(), QueueConfig::default());
+        assert_eq!(q.next_wakeup().unwrap(), Some(30));
+        clock.advance(30);
+        block(q.tick()).unwrap();
+        assert_eq!(store.lock().unwrap().get_job(id).unwrap().state, UploadState::LocalDeleted);
+        assert!(!fs.exists("a"));
+        drop(q);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+}

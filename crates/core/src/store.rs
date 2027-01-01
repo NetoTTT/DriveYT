@@ -69,6 +69,12 @@ CREATE TABLE job_events (
     message TEXT NOT NULL
 );
 CREATE INDEX job_events_job ON job_events(job_id);
+"#, r#"
+ALTER TABLE upload_jobs ADD COLUMN file_size INTEGER;
+ALTER TABLE upload_jobs ADD COLUMN upload_offset INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE upload_jobs ADD COLUMN upload_session TEXT;
+ALTER TABLE upload_jobs ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE upload_jobs ADD COLUMN resume_state TEXT;
 "#];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -505,7 +511,8 @@ impl Store {
     }
 
     const JOB_COLS: &'static str = "id, profile_id, path, title, description, visibility, folder_id,
-        state, video_id, delete_local_after, local_deleted, attempts, error, created_at, updated_at";
+        state, video_id, delete_local_after, local_deleted, attempts, error, created_at, updated_at,
+        file_size, upload_offset, upload_session, next_attempt_at, resume_state";
 
     fn job_row(r: &Row) -> rusqlite::Result<UploadJob> {
         let state: String = r.get(7)?;
@@ -525,6 +532,11 @@ impl Store {
             error: r.get(12)?,
             created_at: r.get(13)?,
             updated_at: r.get(14)?,
+            file_size: r.get::<_, Option<i64>>(15)?.map(|v| v as u64),
+            upload_offset: r.get::<_, i64>(16)? as u64,
+            upload_session: r.get(17)?,
+            next_attempt_at: r.get(18)?,
+            resume_state: r.get::<_, Option<String>>(19)?.and_then(|s| UploadState::parse(&s)),
         })
     }
 
@@ -551,7 +563,8 @@ impl Store {
         let n = self.conn.execute(
             "UPDATE upload_jobs SET path = ?2, title = ?3, description = ?4, visibility = ?5,
              folder_id = ?6, state = ?7, video_id = ?8, delete_local_after = ?9, local_deleted = ?10,
-             attempts = ?11, error = ?12, updated_at = ?13 WHERE id = ?1",
+             attempts = ?11, error = ?12, updated_at = ?13, file_size = ?14, upload_offset = ?15,
+             upload_session = ?16, next_attempt_at = ?17, resume_state = ?18 WHERE id = ?1",
             params![
                 j.id,
                 j.path,
@@ -565,7 +578,12 @@ impl Store {
                 j.local_deleted,
                 j.attempts,
                 j.error,
-                now()
+                now(),
+                j.file_size.map(|v| v as i64),
+                j.upload_offset as i64,
+                j.upload_session,
+                j.next_attempt_at,
+                j.resume_state.map(|s| s.as_str())
             ],
         )?;
         Self::expect_one(n, || format!("job {}", j.id))?;
