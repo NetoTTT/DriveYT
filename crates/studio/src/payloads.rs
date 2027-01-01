@@ -425,6 +425,8 @@ pub struct RawVideo {
     pub video_duration_ms: Option<u64>,
     #[serde(deserialize_with = "lenient_u64")]
     pub time_published_seconds: Option<u64>,
+    #[serde(deserialize_with = "lenient_u64")]
+    pub time_created_seconds: Option<u64>,
     #[serde(deserialize_with = "lenient_obj")]
     pub thumbnail_details: RawThumbDetails,
     #[serde(deserialize_with = "lenient_obj")]
@@ -453,7 +455,11 @@ impl RawVideo {
             duration_secs: self.length_seconds,
             thumbnail_url,
             status: self.status.clone(),
-            published_at: self.time_published_seconds.map(|s| s as i64),
+            published_at: self
+                .time_published_seconds
+                .filter(|s| *s > 0)
+                .or(self.time_created_seconds.filter(|s| *s > 0))
+                .map(|s| s as i64),
             view_count: self.metrics.view_count,
             content_id: identity::parse_marker(&self.tags, &self.description),
             id: self.video_id,
@@ -1117,6 +1123,15 @@ dyt:{id}")}]})
         assert_eq!(v.duration_secs, Some(61));
         assert_eq!(v.view_count, Some(1234));
         assert_eq!(v.published_at, Some(1_700_000_000));
+        let unpublished = json!({"videos": [{"videoId": "u", "timePublishedSeconds": "0", "timeCreatedSeconds": "1600000000"}]}).to_string();
+        assert_eq!(
+            parse_raw_videos(&unpublished)
+                .unwrap()
+                .remove(0)
+                .into_video()
+                .published_at,
+            Some(1_600_000_000)
+        );
         assert_eq!(
             v.thumbnail_url.as_deref(),
             Some("https://i.ytimg.com/l.jpg")
