@@ -53,6 +53,10 @@ pub struct Settings {
     pub default_title_from_filename: bool,
     /// None uploads into the folder being viewed (or unfiled).
     pub default_folder_id: Option<FolderId>,
+    /// A watched folder with more new videos than this waits for confirmation.
+    pub watch_confirm_threshold: u32,
+    /// Uploads per day assumed for the time estimate of a large batch.
+    pub daily_upload_allowance: u32,
 }
 
 impl Default for Settings {
@@ -72,6 +76,8 @@ impl Default for Settings {
             default_made_for_kids: false,
             default_title_from_filename: true,
             default_folder_id: None,
+            watch_confirm_threshold: 50,
+            daily_upload_allowance: 15,
         }
     }
 }
@@ -96,6 +102,11 @@ impl Settings {
         }
         if self.grace_period_secs < 0 {
             return Err(CoreError::Invalid("grace period cannot be negative".into()));
+        }
+        if self.watch_confirm_threshold == 0 || self.daily_upload_allowance == 0 {
+            return Err(CoreError::Invalid(
+                "batch confirmation threshold and daily uploads must be at least 1".into(),
+            ));
         }
         Ok(())
     }
@@ -149,6 +160,14 @@ impl Settings {
                     .map(|f| f.to_string())
                     .unwrap_or_default(),
             ),
+            (
+                "watch_confirm_threshold",
+                self.watch_confirm_threshold.to_string(),
+            ),
+            (
+                "daily_upload_allowance",
+                self.daily_upload_allowance.to_string(),
+            ),
         ]
     }
 
@@ -187,6 +206,12 @@ impl Settings {
                         v.parse().unwrap_or(s.default_title_from_filename)
                 }
                 "default_folder_id" => s.default_folder_id = v.parse().ok(),
+                "watch_confirm_threshold" => {
+                    s.watch_confirm_threshold = v.parse().unwrap_or(s.watch_confirm_threshold)
+                }
+                "daily_upload_allowance" => {
+                    s.daily_upload_allowance = v.parse().unwrap_or(s.daily_upload_allowance)
+                }
                 _ => {}
             }
         }
@@ -200,6 +225,12 @@ impl Settings {
             }
             if s.grace_period_secs < 0 {
                 s.grace_period_secs = d.grace_period_secs;
+            }
+            if s.watch_confirm_threshold == 0 {
+                s.watch_confirm_threshold = d.watch_confirm_threshold;
+            }
+            if s.daily_upload_allowance == 0 {
+                s.daily_upload_allowance = d.daily_upload_allowance;
             }
             if s.validate().is_err() {
                 s.debug_url = d.debug_url;
@@ -259,6 +290,8 @@ mod tests {
             default_made_for_kids: true,
             default_title_from_filename: false,
             default_folder_id: Some(7),
+            watch_confirm_threshold: 80,
+            daily_upload_allowance: 20,
         };
         let pairs = s.to_pairs();
         let back = Settings::from_pairs(pairs.iter().map(|(k, v)| (*k, v.as_str())));

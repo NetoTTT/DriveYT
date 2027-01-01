@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::{AppService, EnqueueOptions, ServiceEvent, is_video_file};
 use crate::error::{CoreError, CoreResult};
@@ -67,7 +68,11 @@ fn count(c: &mut WatchCounts, r: &WatchFileRow) {
 pub fn watch_dir_view(root_name: &str, rows: &[WatchFileRow], dir: &str) -> WatchDirView {
     let mut dir = dir.trim_matches('/').to_string();
     let inside = |d: &str, r: &WatchFileRow| {
-        d.is_empty() || r.subfolder == d || r.subfolder.starts_with(&format!("{d}/"))
+        d.is_empty()
+            || r.subfolder == d
+            || (r.subfolder.len() > d.len()
+                && r.subfolder.starts_with(d)
+                && r.subfolder.as_bytes()[d.len()] == b'/')
     };
     while !dir.is_empty() && !rows.iter().any(|r| inside(&dir, r)) {
         dir = split_rel(&dir).0.to_string();
@@ -82,6 +87,7 @@ pub fn watch_dir_view(root_name: &str, rows: &[WatchFileRow], dir: &str) -> Watc
         crumbs.push((part.to_string(), acc.clone()));
     }
     let mut dirs: Vec<WatchDirEntry> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
     let mut files = Vec::new();
     for r in rows.iter().filter(|r| inside(&dir, r)) {
         if r.subfolder == dir {
@@ -94,26 +100,27 @@ pub fn watch_dir_view(root_name: &str, rows: &[WatchFileRow], dir: &str) -> Watc
             &r.subfolder[dir.len() + 1..]
         };
         let name = rest.split('/').next().unwrap_or(rest);
-        let rel = if dir.is_empty() {
-            name.to_string()
-        } else {
-            format!("{dir}/{name}")
-        };
-        let i = match dirs.iter().position(|d| d.rel_path == rel) {
-            Some(i) => i,
+        let i = match index.get(name) {
+            Some(i) => *i,
             None => {
+                let rel = if dir.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{dir}/{name}")
+                };
                 dirs.push(WatchDirEntry {
                     name: name.to_string(),
                     rel_path: rel,
                     counts: WatchCounts::default(),
                 });
+                index.insert(name.to_string(), dirs.len() - 1);
                 dirs.len() - 1
             }
         };
         count(&mut dirs[i].counts, r);
     }
-    dirs.sort_by_key(|d| d.name.to_lowercase());
-    files.sort_by_key(|f| f.file_name.to_lowercase());
+    dirs.sort_by_cached_key(|d| d.name.to_lowercase());
+    files.sort_by_cached_key(|f| f.file_name.to_lowercase());
     WatchDirView {
         crumbs,
         dirs,
@@ -121,98 +128,145 @@ pub fn watch_dir_view(root_name: &str, rows: &[WatchFileRow], dir: &str) -> Watc
     }
 }
 
-fn real_key(p: &Path) -> Option<PathBuf> {
-    let r = std::fs::canonicalize(p).ok()?;
-    let s = r.to_string_lossy().into_owned();
-    Some(PathBuf::from(if cfg!(windows) {
-        s.to_lowercase()
+fn norm_key(p: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(p.to_string_lossy().to_lowercase())
     } else {
-        s
-    }))
+        p
+    }
 }
 
-/// Canonical directories reachable from `root`, following junctions and symlinks.
-fn reached_dirs(root: &Path) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    let mut out = Vec::new();
-    while let Some((d, depth)) = stack.pop() {
-        let Some(k) = real_key(&d) else { continue };
-        if depth > 32 || !seen.insert(k.clone()) {
-            continue;
-        }
-        out.push(k);
-        if let Ok(rd) = std::fs::read_dir(&d) {
-            for e in rd.flatten() {
-                if std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()) {
-                    stack.push((e.path(), depth + 1));
-                }
-            }
-        }
-    }
-    out
+fn real_key(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok().map(norm_key)
 }
 
 struct DiskFile {
     rel: String,
     abs: PathBuf,
-    real: Option<PathBuf>,
+    real: PathBuf,
     size: u64,
     mtime: i64,
 }
 
-fn scan_dir(root: &Path, dir: &Path, out: &mut Vec<DiskFile>) {
-    let mut seen = std::collections::HashSet::new();
-    scan_dir_inner(root, dir, out, &mut seen, 0);
+#[derive(Default)]
+struct Tree {
+    /// Canonical directories reached, following junctions and symlinks.
+    dirs: Vec<PathBuf>,
+    files: Vec<DiskFile>,
 }
 
-fn scan_dir_inner(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<DiskFile>,
-    seen: &mut std::collections::HashSet<std::path::PathBuf>,
-    depth: usize,
-) {
-    if depth > 32 {
-        return;
-    }
-    if let Ok(real) = std::fs::canonicalize(dir)
-        && !seen.insert(real)
-    {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
+/// Walks a watched folder once. Only the root and linked directories are canonicalized;
+/// plain entries derive their real path from their parent.
+fn walk(root: &Path) -> Tree {
+    let mut tree = Tree::default();
+    let Some(real_root) = real_key(root) else {
+        return tree;
     };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(meta) = std::fs::metadata(&p) else {
+    let mut seen = HashSet::from([real_root.clone()]);
+    let mut stack = vec![(root.to_path_buf(), real_root, String::new(), 0usize)];
+    while let Some((dir, real, rel, depth)) = stack.pop() {
+        tree.dirs.push(real.clone());
+        let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
-        if meta.is_dir() {
-            scan_dir_inner(root, &p, out, seen, depth + 1);
-        } else if meta.is_file() && is_video_file(&p) {
-            let Ok(rel) = p.strip_prefix(root) else {
-                continue;
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let p = e.path();
+            let (is_dir, link_meta) = if ft.is_symlink() {
+                match std::fs::metadata(&p) {
+                    Ok(m) => (m.is_dir(), Some(m)),
+                    Err(_) => continue,
+                }
+            } else {
+                (ft.is_dir(), None)
             };
-            let rel = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_millis() as i64);
-            out.push(DiskFile {
-                rel,
-                real: real_key(&p),
-                abs: p,
-                size: meta.len(),
-                mtime,
-            });
+            let name = e.file_name().to_string_lossy().into_owned();
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if is_dir {
+                if depth >= 32 {
+                    continue;
+                }
+                let child_real = if link_meta.is_some() {
+                    match real_key(&p) {
+                        Some(r) if seen.insert(r.clone()) => r,
+                        _ => continue,
+                    }
+                } else {
+                    real.join(norm_key(PathBuf::from(&name)))
+                };
+                stack.push((p, child_real, child_rel, depth + 1));
+            } else if is_video_file(&p) {
+                let meta = match link_meta {
+                    Some(m) => m,
+                    None => match e.metadata() {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    },
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis() as i64);
+                tree.files.push(DiskFile {
+                    rel: child_rel,
+                    real: real.join(norm_key(PathBuf::from(&name))),
+                    abs: p,
+                    size: meta.len(),
+                    mtime,
+                });
+            }
         }
+    }
+    tree
+}
+
+/// Last scan of a watched folder; every view read comes from here, never from the disk.
+#[derive(Debug, Default)]
+pub(super) struct WatchCache {
+    on_disk: HashMap<String, u64>,
+    real_files: HashSet<PathBuf>,
+    dirs: Vec<PathBuf>,
+    titles: HashMap<String, String>,
+    overlap: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct WatchRuntime {
+    caches: HashMap<WatchId, Arc<WatchCache>>,
+    scanning: HashSet<WatchId>,
+    next_due: HashMap<WatchId, Instant>,
+}
+
+/// Bigger trees are rescanned less often.
+pub fn watch_scan_interval(files: usize) -> Duration {
+    Duration::from_secs(match files {
+        0..500 => 5,
+        500..2000 => 30,
+        _ => 60,
+    })
+}
+
+/// Days a batch takes at the assumed daily allowance.
+pub fn batch_days(count: usize, per_day: u32) -> usize {
+    count.div_ceil(per_day.max(1) as usize).max(1)
+}
+
+struct ScanGuard<'a> {
+    svc: &'a AppService,
+    id: WatchId,
+}
+
+impl Drop for ScanGuard<'_> {
+    fn drop(&mut self) {
+        self.svc.watch_rt().scanning.remove(&self.id);
     }
 }
 
@@ -247,6 +301,14 @@ fn folder_name_of(path: &Path) -> String {
 }
 
 impl AppService {
+    fn watch_rt(&self) -> std::sync::MutexGuard<'_, WatchRuntime> {
+        self.watch_rt.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn watch_cache(&self, id: WatchId) -> Option<Arc<WatchCache>> {
+        self.watch_rt().caches.get(&id).cloned()
+    }
+
     /// Options for a new watched folder, taken from the upload defaults in Settings.
     pub fn default_watch_options(&self) -> CoreResult<WatchOptions> {
         let s = self.settings()?;
@@ -334,11 +396,18 @@ impl AppService {
         Ok(w)
     }
 
+    fn watch_dirs(&self, w: &WatchedFolder) -> Vec<PathBuf> {
+        match self.watch_cache(w.id) {
+            Some(c) => c.dirs.clone(),
+            None => walk(Path::new(&w.path)).dirs,
+        }
+    }
+
     fn check_overlap(&self, path: &Path) -> CoreResult<()> {
         let Some(new_root) = real_key(path) else {
             return Ok(());
         };
-        let new_dirs = reached_dirs(path);
+        let mut new_dirs = None;
         for w in self.watched_folders()? {
             let p = Path::new(&w.path);
             let name = folder_name_of(p);
@@ -346,11 +415,12 @@ impl AppService {
             if root == new_root {
                 return Err(CoreError::Invalid(format!("{} is already watched", w.path)));
             }
-            if reached_dirs(p).iter().any(|d| new_root.starts_with(d)) {
+            if self.watch_dirs(&w).iter().any(|d| new_root.starts_with(d)) {
                 return Err(CoreError::Invalid(format!(
                     "Already covered by watched folder {name}"
                 )));
             }
+            let new_dirs = new_dirs.get_or_insert_with(|| walk(path).dirs);
             if new_dirs.iter().any(|d| root.starts_with(d)) {
                 return Err(CoreError::Invalid(format!(
                     "{name} is already watched inside this folder. Remove that watch first."
@@ -365,35 +435,26 @@ impl AppService {
         let mut out = HashMap::new();
         for w in self.watched_folders()?.into_iter().filter(|w| w.id < id) {
             let root = PathBuf::from(&w.path);
-            let mut disk = Vec::new();
-            scan_dir(&root, &root, &mut disk);
             let name = folder_name_of(&root);
-            for d in disk {
-                if let Some(r) = d.real {
-                    out.entry(r).or_insert_with(|| name.clone());
-                }
+            let files: Vec<PathBuf> = match self.watch_cache(w.id) {
+                Some(c) => c.real_files.iter().cloned().collect(),
+                None => walk(&root).files.into_iter().map(|d| d.real).collect(),
+            };
+            for r in files {
+                out.entry(r).or_insert_with(|| name.clone());
             }
         }
         Ok(out)
     }
 
-    /// Warning for a watch whose files are already tracked by an earlier watch.
+    /// Warning for a watch whose files are already tracked by an earlier watch (from the last scan).
     pub fn watch_overlap_warning(&self, id: WatchId) -> CoreResult<Option<String>> {
-        let claimed = self.claimed_before(id)?;
-        if claimed.is_empty() {
-            return Ok(None);
-        }
-        let root = PathBuf::from(self.with_store(|s| self.own_watch(s, id))?.path);
-        let mut disk = Vec::new();
-        scan_dir(&root, &root, &mut disk);
-        Ok(disk
-            .iter()
-            .find_map(|d| d.real.as_ref().and_then(|r| claimed.get(r)))
-            .map(|name| {
-                format!(
-                    "This folder overlaps watched folder {name}; files tracked there are skipped here. Remove this watch."
-                )
-            }))
+        Ok(self.watch_cache(id).and_then(|c| c.overlap.clone()))
+    }
+
+    /// False until the first scan of the watch has finished.
+    pub fn watch_scanned(&self, id: WatchId) -> bool {
+        self.watch_rt().caches.contains_key(&id)
     }
 
     /// Changes options; a new parent moves the watched folder's DriveYT folder there.
@@ -426,8 +487,39 @@ impl AppService {
             w.paused = paused;
             s.update_watch(&w)
         })?;
+        self.watch_rt().next_due.remove(&id);
         self.emit(ServiceEvent::QueueChanged);
         Ok(())
+    }
+
+    /// Answers the large-batch notice: `upload_all` enqueues the batch on the next scans,
+    /// otherwise the watch stays paused and nothing is enqueued.
+    pub fn confirm_watch_batch(&self, id: WatchId, upload_all: bool) -> CoreResult<()> {
+        self.with_store(|s| {
+            let mut w = self.own_watch(s, id)?;
+            w.pending_confirm = 0;
+            w.paused = !upload_all;
+            w.bulk_approved = upload_all;
+            s.update_watch(&w)
+        })?;
+        self.watch_rt().next_due.remove(&id);
+        self.emit(ServiceEvent::QueueChanged);
+        Ok(())
+    }
+
+    /// Notice text for a watch waiting for batch confirmation.
+    pub fn watch_batch_notice(&self, w: &WatchedFolder) -> Option<String> {
+        if w.pending_confirm == 0 {
+            return None;
+        }
+        let per_day = self.settings().map_or(15, |s| s.daily_upload_allowance);
+        let days = batch_days(w.pending_confirm, per_day);
+        Some(format!(
+            "{} videos found in {}. YouTube usually allows about {per_day} uploads per day, so this would take about {days} day{}.",
+            w.pending_confirm,
+            folder_name_of(Path::new(&w.path)),
+            if days == 1 { "" } else { "s" }
+        ))
     }
 
     /// Stops watching; local files, DriveYT folders and queued jobs are kept.
@@ -436,170 +528,264 @@ impl AppService {
             self.own_watch(s, id)?;
             s.delete_watch(id)
         })?;
+        {
+            let mut rt = self.watch_rt();
+            rt.caches.remove(&id);
+            rt.next_due.remove(&id);
+        }
         self.emit(ServiceEvent::QueueChanged);
         Ok(())
     }
 
-    /// Scans every active watched folder; returns the number of jobs enqueued.
+    /// Scans every watched folder now; returns the number of jobs enqueued.
     pub fn scan_watched_folders(&self) -> CoreResult<usize> {
         let mut added = 0;
         for w in self.watched_folders()? {
-            if !w.paused {
+            added += self.scan_watched_folder(w.id)?;
+        }
+        Ok(added)
+    }
+
+    /// Scans the watched folders whose interval has elapsed; meant for a background thread.
+    pub fn scan_due_watched_folders(&self) -> CoreResult<usize> {
+        let now = Instant::now();
+        let mut added = 0;
+        for w in self.watched_folders()? {
+            let due = self
+                .watch_rt()
+                .next_due
+                .get(&w.id)
+                .is_none_or(|t| now >= *t);
+            if due {
                 added += self.scan_watched_folder(w.id)?;
             }
         }
         Ok(added)
     }
 
-    /// A file is enqueued once its size and mtime are unchanged between two scans.
+    fn begin_scan(&self, id: WatchId) -> Option<ScanGuard<'_>> {
+        let fresh = self.watch_rt().scanning.insert(id);
+        fresh.then(|| ScanGuard { svc: self, id })
+    }
+
+    /// Walks the folder (never on the UI thread), refreshes the cache and, unless paused,
+    /// enqueues files whose size and mtime are unchanged since the previous scan.
     /// Files already seen with the same size and mtime are never enqueued again.
+    /// Skips silently when the same watch is already being scanned.
     pub fn scan_watched_folder(&self, id: WatchId) -> CoreResult<usize> {
-        let root_path = PathBuf::from(self.with_store(|s| self.own_watch(s, id))?.path);
+        let Some(_guard) = self.begin_scan(id) else {
+            return Ok(0);
+        };
+        let w = self.with_store(|s| self.own_watch(s, id))?;
+        let tree = walk(Path::new(&w.path));
         let claimed = self.claimed_before(id)?;
-        let mut disk = Vec::new();
-        scan_dir(&root_path, &root_path, &mut disk);
-        disk.retain(|d| d.real.as_ref().is_none_or(|r| !claimed.contains_key(r)));
-        let (added, changed) = self.with_store(|s| {
-            let mut w = self.own_watch(s, id)?;
-            let jobs: HashMap<JobId, UploadJob> = s
-                .list_jobs(self.profile, None)?
-                .into_iter()
-                .map(|j| (j.id, j))
-                .collect();
-            let mut rows: HashMap<String, WatchFile> = HashMap::new();
-            let mut changed = false;
-            for mut f in s.list_watch_files(id)? {
-                if let Some(j) = f.job_id.and_then(|jid| jobs.get(&jid)) {
-                    let video = j.video_id.clone().or(f.video_id.clone());
-                    if f.last_state != Some(j.state) || f.video_id != video {
-                        f.last_state = Some(j.state);
-                        f.video_id = video;
-                        f = s.save_watch_file(&f)?;
-                        changed = true;
-                    }
+        let overlap = tree
+            .files
+            .iter()
+            .find_map(|d| claimed.get(&d.real))
+            .map(|name| {
+                format!(
+                    "This folder overlaps watched folder {name}; files tracked there are skipped here. Remove this watch."
+                )
+            });
+        let eligible: Vec<&DiskFile> = tree
+            .files
+            .iter()
+            .filter(|d| !claimed.contains_key(&d.real))
+            .collect();
+        let (added, changed) = if w.paused {
+            (0, false)
+        } else {
+            let threshold = self.settings()?.watch_confirm_threshold as usize;
+            self.with_store(|s| s.in_tx(|s| self.apply_scan(s, id, &eligible, threshold)))?
+        };
+        let titles = self.with_store(|s| {
+            let mut t = HashMap::new();
+            for f in s.list_watch_files(id)? {
+                if let Some(v) = f.video_id
+                    && let Ok(video) = s.get_video(self.profile, &v)
+                {
+                    t.insert(v, video.title);
                 }
-                rows.insert(f.rel_path.clone(), f);
             }
-            let mut active_paths: HashSet<&str> = jobs
-                .values()
-                .filter(|j| !j.is_finished())
-                .map(|j| j.path.as_str())
-                .collect();
-            let mut added = 0;
-            for d in &disk {
-                let abs = d.abs.to_string_lossy().into_owned();
-                let mut row = match rows.remove(&d.rel) {
-                    Some(r) => r,
-                    None => {
-                        let existing = jobs.values().find(|j| {
-                            j.path.eq_ignore_ascii_case(&abs)
-                                && j.file_size.is_none_or(|sz| sz == d.size)
-                        });
-                        s.save_watch_file(&WatchFile {
-                            id: 0,
-                            watch_id: id,
-                            rel_path: d.rel.clone(),
-                            size: d.size,
-                            mtime: d.mtime,
-                            enqueued: existing.is_some(),
-                            job_id: existing.map(|j| j.id),
-                            video_id: existing.and_then(|j| j.video_id.clone()),
-                            last_state: existing.map(|j| j.state),
-                        })?;
-                        changed = true;
-                        continue;
-                    }
-                };
-                let same = row.size == d.size && row.mtime == d.mtime;
-                if row.enqueued {
-                    let busy = row
-                        .job_id
-                        .and_then(|j| jobs.get(&j))
-                        .is_some_and(job_active);
-                    if same || busy {
-                        continue;
-                    }
-                    row.enqueued = false;
-                    row.job_id = None;
-                    row.video_id = None;
-                    row.last_state = None;
-                    row.size = d.size;
-                    row.mtime = d.mtime;
-                    s.save_watch_file(&row)?;
-                    changed = true;
-                    continue;
-                }
-                if !same {
-                    row.size = d.size;
-                    row.mtime = d.mtime;
-                    s.save_watch_file(&row)?;
-                    changed = true;
-                    continue;
-                }
-                if active_paths.contains(abs.as_str()) {
-                    continue;
-                }
-                let root = self.watch_root(s, &mut w)?;
-                let (sub, _) = split_rel(&d.rel);
-                let folder = self.folder_for(s, root, sub)?;
-                let opts = EnqueueOptions {
-                    folder_id: Some(folder),
-                    visibility: w.options.visibility,
-                    made_for_kids: w.options.made_for_kids,
-                    description: String::new(),
-                    delete_local_after: w.options.delete_local_after,
-                    recursive: false,
-                    title_from_filename: w.options.title_from_filename,
-                };
-                let job = self.create_upload_job(s, &d.abs, &opts)?;
-                row.enqueued = true;
-                row.job_id = Some(job.id);
-                row.last_state = Some(job.state);
-                s.save_watch_file(&row)?;
-                active_paths.insert(d.abs.to_str().unwrap_or_default());
-                added += 1;
-                changed = true;
-            }
-            Ok((added, changed))
+            Ok(t)
         })?;
+        let cache = WatchCache {
+            on_disk: tree.files.iter().map(|d| (d.rel.clone(), d.size)).collect(),
+            real_files: tree.files.iter().map(|d| d.real.clone()).collect(),
+            dirs: tree.dirs,
+            titles,
+            overlap,
+        };
+        {
+            let mut rt = self.watch_rt();
+            rt.next_due.insert(
+                id,
+                Instant::now() + watch_scan_interval(cache.on_disk.len()),
+            );
+            rt.caches.insert(id, Arc::new(cache));
+        }
         if added > 0 {
             self.emit(ServiceEvent::FoldersChanged);
         }
         if changed {
             self.emit(ServiceEvent::QueueChanged);
         }
+        self.emit(ServiceEvent::WatchScanned(id));
         Ok(added)
     }
 
-    /// Video files of a watched folder: on disk now, plus uploaded files no longer on disk.
+    fn apply_scan(
+        &self,
+        s: &Store,
+        id: WatchId,
+        disk: &[&DiskFile],
+        threshold: usize,
+    ) -> CoreResult<(usize, bool)> {
+        let mut w = self.own_watch(s, id)?;
+        let jobs: HashMap<JobId, UploadJob> = s
+            .list_jobs(self.profile, None)?
+            .into_iter()
+            .map(|j| (j.id, j))
+            .collect();
+        let jobs_by_path: HashMap<String, &UploadJob> =
+            jobs.values().map(|j| (j.path.to_lowercase(), j)).collect();
+        let mut rows: HashMap<String, WatchFile> = HashMap::new();
+        let mut changed = false;
+        for mut f in s.list_watch_files(id)? {
+            if let Some(j) = f.job_id.and_then(|jid| jobs.get(&jid)) {
+                let video = j.video_id.clone().or(f.video_id.clone());
+                if f.last_state != Some(j.state) || f.video_id != video {
+                    f.last_state = Some(j.state);
+                    f.video_id = video;
+                    f = s.save_watch_file(&f)?;
+                    changed = true;
+                }
+            }
+            rows.insert(f.rel_path.clone(), f);
+        }
+        let mut active_paths: HashSet<String> = jobs
+            .values()
+            .filter(|j| !j.is_finished())
+            .map(|j| j.path.to_lowercase())
+            .collect();
+        let mut pending = 0usize;
+        let mut ready: Vec<(&DiskFile, WatchFile)> = Vec::new();
+        for d in disk {
+            let abs = d.abs.to_string_lossy().to_lowercase();
+            let mut row = match rows.remove(&d.rel) {
+                Some(r) => r,
+                None => {
+                    let existing = jobs_by_path
+                        .get(&abs)
+                        .filter(|j| j.file_size.is_none_or(|sz| sz == d.size));
+                    s.save_watch_file(&WatchFile {
+                        id: 0,
+                        watch_id: id,
+                        rel_path: d.rel.clone(),
+                        size: d.size,
+                        mtime: d.mtime,
+                        enqueued: existing.is_some(),
+                        job_id: existing.map(|j| j.id),
+                        video_id: existing.and_then(|j| j.video_id.clone()),
+                        last_state: existing.map(|j| j.state),
+                    })?;
+                    changed = true;
+                    if existing.is_none() && !active_paths.contains(&abs) {
+                        pending += 1;
+                    }
+                    continue;
+                }
+            };
+            let same = row.size == d.size && row.mtime == d.mtime;
+            if row.enqueued {
+                let busy = row
+                    .job_id
+                    .and_then(|j| jobs.get(&j))
+                    .is_some_and(job_active);
+                if same || busy {
+                    continue;
+                }
+                row.enqueued = false;
+                row.job_id = None;
+                row.video_id = None;
+                row.last_state = None;
+                row.size = d.size;
+                row.mtime = d.mtime;
+                s.save_watch_file(&row)?;
+                changed = true;
+                pending += 1;
+                continue;
+            }
+            let active = active_paths.contains(&abs);
+            if !active {
+                pending += 1;
+            }
+            if !same {
+                row.size = d.size;
+                row.mtime = d.mtime;
+                s.save_watch_file(&row)?;
+                changed = true;
+                continue;
+            }
+            if !active {
+                ready.push((d, row));
+            }
+        }
+        if !w.bulk_approved && pending > threshold {
+            w.paused = true;
+            w.pending_confirm = pending;
+            s.update_watch(&w)?;
+            return Ok((0, true));
+        }
+        let mut added = 0;
+        for (d, mut row) in ready {
+            let root = self.watch_root(s, &mut w)?;
+            let (sub, _) = split_rel(&d.rel);
+            let folder = self.folder_for(s, root, sub)?;
+            let opts = EnqueueOptions {
+                folder_id: Some(folder),
+                visibility: w.options.visibility,
+                made_for_kids: w.options.made_for_kids,
+                description: String::new(),
+                delete_local_after: w.options.delete_local_after,
+                recursive: false,
+                title_from_filename: w.options.title_from_filename,
+            };
+            let job = self.create_upload_job(s, &d.abs, &opts)?;
+            row.enqueued = true;
+            row.job_id = Some(job.id);
+            row.last_state = Some(job.state);
+            s.save_watch_file(&row)?;
+            active_paths.insert(d.abs.to_string_lossy().to_lowercase());
+            added += 1;
+            changed = true;
+        }
+        if w.bulk_approved && pending == added {
+            w.bulk_approved = false;
+            s.update_watch(&w)?;
+        }
+        Ok((added, changed))
+    }
+
+    /// Video files of a watched folder as of the last scan, plus uploaded files no longer
+    /// on disk. Reads the cache and the database only; empty before the first scan.
     pub fn watched_files(&self, id: WatchId) -> CoreResult<Vec<WatchFileRow>> {
-        let (w, rows, jobs, titles) = self.with_store(|s| {
-            let w = self.own_watch(s, id)?;
+        let Some(cache) = self.watch_cache(id) else {
+            return Ok(Vec::new());
+        };
+        let (rows, jobs) = self.with_store(|s| {
+            self.own_watch(s, id)?;
             let rows = s.list_watch_files(id)?;
             let jobs: HashMap<JobId, UploadJob> = s
                 .list_jobs(self.profile, None)?
                 .into_iter()
                 .map(|j| (j.id, j))
                 .collect();
-            let titles: HashMap<String, String> = rows
-                .iter()
-                .filter_map(|f| {
-                    let vid = f
-                        .job_id
-                        .and_then(|j| jobs.get(&j))
-                        .and_then(|j| j.video_id.clone())
-                        .or(f.video_id.clone())?;
-                    let t = s.get_video(self.profile, &vid).ok()?.title;
-                    Some((vid, t))
-                })
-                .collect();
-            Ok((w, rows, jobs, titles))
+            Ok((rows, jobs))
         })?;
-        let root = PathBuf::from(&w.path);
-        let mut disk = Vec::new();
-        scan_dir(&root, &root, &mut disk);
-        let on_disk: HashMap<String, u64> = disk.into_iter().map(|d| (d.rel, d.size)).collect();
-        let mut out = Vec::new();
+        let on_disk = &cache.on_disk;
+        let mut out = Vec::with_capacity(on_disk.len());
         let mut seen = HashSet::new();
         for f in rows {
             let state = f
@@ -627,7 +813,7 @@ impl AppService {
             let video_id = job.and_then(|j| j.video_id.clone()).or(f.video_id.clone());
             let title = video_id
                 .as_ref()
-                .and_then(|v| titles.get(v).cloned())
+                .and_then(|v| cache.titles.get(v).cloned())
                 .or_else(|| job.map(|j| j.title.clone()))
                 .unwrap_or_default();
             let mut row = row_for(
@@ -642,7 +828,7 @@ impl AppService {
             row.title = title;
             out.push(row);
         }
-        for (rel, size) in &on_disk {
+        for (rel, size) in on_disk {
             if !seen.contains(rel) {
                 out.push(row_for(
                     rel,
@@ -654,7 +840,7 @@ impl AppService {
                 ));
             }
         }
-        out.sort_by_key(|r| r.rel_path.to_lowercase());
+        out.sort_by_cached_key(|r| r.rel_path.to_lowercase());
         Ok(out)
     }
 }
@@ -841,6 +1027,7 @@ mod tests {
             assert!(svc.queue_snapshot().unwrap().jobs.is_empty());
             let w = svc.watched_folders().unwrap().remove(0);
             std::fs::remove_file(root.join("x.mp4")).unwrap();
+            svc.scan_watched_folders().unwrap();
             let files = svc.watched_files(w.id).unwrap();
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].status, WatchFileStatus::UploadedRemoved);
@@ -970,5 +1157,242 @@ mod tests {
         env.svc.scan_watched_folders().unwrap();
         env.svc.scan_watched_folders().unwrap();
         assert_eq!(env.svc.queue_snapshot().unwrap().jobs.len(), 1);
+    }
+
+    fn with_deadline(f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => h.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(e) = h.join() {
+                    std::panic::resume_unwind(e);
+                }
+            }
+            Err(_) => panic!("watch scan test timed out (possible deadlock)"),
+        }
+    }
+
+    fn env_threshold(tag: &str, threshold: u32) -> super::super::tests::Env {
+        let env = env_with(vec![], tag);
+        let mut st = env.svc.settings().unwrap();
+        st.watch_confirm_threshold = threshold;
+        st.daily_upload_allowance = 2;
+        env.svc.save_settings(&st).unwrap();
+        env
+    }
+
+    #[test]
+    fn large_batch_waits_for_confirmation() {
+        with_deadline(large_batch_waits_for_confirmation_body);
+    }
+
+    fn large_batch_waits_for_confirmation_body() {
+        let env = env_threshold("watch-batch", 3);
+        let root = env.dir.join("Big");
+        for i in 0..5 {
+            write(&root.join(format!("s/v{i}.mp4")), 10);
+        }
+        let w = env.svc.add_watched_folder(&root, opts()).unwrap();
+        for _ in 0..3 {
+            assert_eq!(env.svc.scan_watched_folders().unwrap(), 0);
+        }
+        let w = env
+            .svc
+            .watched_folders()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == w.id)
+            .unwrap();
+        assert!(w.paused);
+        assert_eq!(w.pending_confirm, 5);
+        let notice = env.svc.watch_batch_notice(&w).unwrap();
+        assert!(notice.starts_with("5 videos found in Big."), "{notice}");
+        assert!(notice.contains("about 3 days"), "{notice}");
+        assert!(env.svc.queue_snapshot().unwrap().jobs.is_empty());
+        assert_eq!(env.svc.watched_files(w.id).unwrap().len(), 5);
+
+        env.svc.confirm_watch_batch(w.id, false).unwrap();
+        env.svc.scan_watched_folders().unwrap();
+        let kept = env.svc.watched_folders().unwrap().remove(0);
+        assert!(kept.paused);
+        assert_eq!(kept.pending_confirm, 0);
+        assert!(env.svc.queue_snapshot().unwrap().jobs.is_empty());
+
+        env.svc.confirm_watch_batch(w.id, true).unwrap();
+        assert_eq!(env.svc.scan_watched_folders().unwrap(), 5);
+        let after = env.svc.watched_folders().unwrap().remove(0);
+        assert!(!after.paused && !after.bulk_approved);
+
+        write(&root.join("new1.mp4"), 10);
+        write(&root.join("new2.mp4"), 10);
+        env.svc.scan_watched_folders().unwrap();
+        assert_eq!(env.svc.scan_watched_folders().unwrap(), 2);
+        assert_eq!(env.svc.queue_snapshot().unwrap().jobs.len(), 7);
+    }
+
+    #[test]
+    fn guard_applies_to_detected_files_and_keeps_existing_jobs() {
+        let env = env_threshold("watch-batch-existing", 3);
+        let root = env.dir.join("Old");
+        for i in 0..6 {
+            write(&root.join(format!("v{i}.mp4")), 10);
+        }
+        let queued = root.join("v0.mp4");
+        env.svc
+            .enqueue(std::slice::from_ref(&queued), &EnqueueOptions::default())
+            .unwrap();
+        let w = env.svc.add_watched_folder(&root, opts()).unwrap();
+        env.svc
+            .with_store(|s| {
+                for i in 1..6 {
+                    s.save_watch_file(&WatchFile {
+                        id: 0,
+                        watch_id: w.id,
+                        rel_path: format!("v{i}.mp4"),
+                        size: 10,
+                        mtime: 0,
+                        enqueued: false,
+                        job_id: None,
+                        video_id: None,
+                        last_state: None,
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(env.svc.scan_watched_folders().unwrap(), 0);
+        let w = env.svc.watched_folders().unwrap().remove(0);
+        assert!(w.paused);
+        assert_eq!(w.pending_confirm, 5);
+        assert_eq!(env.svc.queue_snapshot().unwrap().jobs.len(), 1);
+    }
+
+    #[test]
+    fn batch_state_survives_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("driveyt-watch-batch-rs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("R");
+        for i in 0..4 {
+            write(&root.join(format!("v{i}.mp4")), 10);
+        }
+        let db = dir.join("db.sqlite");
+        let make = || {
+            let store = Store::open(&db).unwrap();
+            let profile = match store.list_profiles().unwrap().into_iter().next() {
+                Some(p) => p.id,
+                None => store.create_profile("p", None).unwrap().id,
+            };
+            let svc = AppService::with_parts(
+                profile,
+                std::sync::Arc::new(std::sync::Mutex::new(store)),
+                std::sync::Arc::new(crate::driver::MockDriver::default()),
+                std::sync::Arc::new(crate::queue::RealFs),
+                std::sync::Arc::new(crate::queue::SystemClock),
+                crate::queue::QueueConfig::default(),
+            );
+            let mut st = svc.settings().unwrap();
+            st.watch_confirm_threshold = 2;
+            svc.save_settings(&st).unwrap();
+            svc
+        };
+        {
+            let svc = make();
+            svc.add_watched_folder(&root, opts()).unwrap();
+            svc.scan_watched_folders().unwrap();
+        }
+        {
+            let svc = make();
+            let w = svc.watched_folders().unwrap().remove(0);
+            assert!(w.paused);
+            assert_eq!(w.pending_confirm, 4);
+            assert!(!svc.watch_scanned(w.id));
+            assert!(svc.watched_files(w.id).unwrap().is_empty());
+            svc.scan_watched_folders().unwrap();
+            assert_eq!(svc.watched_files(w.id).unwrap().len(), 4);
+            assert!(svc.queue_snapshot().unwrap().jobs.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn big_tree_scans_fast_and_views_read_the_cache() {
+        with_deadline(big_tree_scans_fast_and_views_read_the_cache_body);
+    }
+
+    fn big_tree_scans_fast_and_views_read_the_cache_body() {
+        let env = env_with(vec![], "watch-big");
+        let root = env.dir.join("Huge");
+        let (dirs, per) = (40, 75);
+        for d in 0..dirs {
+            let sub = root.join(format!("g{}/d{d}", d % 5));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..per {
+                std::fs::write(sub.join(format!("clip{f}.mp4")), [1u8]).unwrap();
+            }
+            std::fs::write(sub.join("notes.txt"), [1u8]).unwrap();
+        }
+        let total = dirs * per;
+        let w = env.svc.add_watched_folder(&root, opts()).unwrap();
+
+        let t = Instant::now();
+        env.svc.scan_watched_folder(w.id).unwrap();
+        let first = t.elapsed();
+        let t = Instant::now();
+        env.svc.scan_watched_folder(w.id).unwrap();
+        let second = t.elapsed();
+        let t = Instant::now();
+        let rows = env.svc.watched_files(w.id).unwrap();
+        let view = watch_dir_view("Huge", &rows, "g1/d6");
+        let root_view = watch_dir_view("Huge", &rows, "");
+        let read = t.elapsed();
+        eprintln!(
+            "{total} files: first scan {first:?}, second scan {second:?}, rows+views {read:?}"
+        );
+        assert_eq!(rows.len(), total);
+        assert_eq!(view.files.len(), per);
+        assert_eq!(root_view.dirs.len(), 5);
+        assert!(first < Duration::from_secs(20), "first scan {first:?}");
+        assert!(second < Duration::from_secs(20), "second scan {second:?}");
+        assert!(read < Duration::from_secs(2), "view {read:?}");
+        let w = env.svc.watched_folders().unwrap().remove(0);
+        assert!(w.paused);
+        assert_eq!(w.pending_confirm, total);
+        assert_eq!(watch_scan_interval(total), Duration::from_secs(60));
+        assert!(env.svc.scan_due_watched_folders().is_ok());
+
+        let moved = env.dir.join("Gone");
+        std::fs::rename(&root, &moved).unwrap();
+        let t = Instant::now();
+        let rows = env.svc.watched_files(w.id).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(rows.len(), total);
+        assert!(rows.iter().all(|r| r.on_disk));
+        assert!(env.svc.watch_overlap_warning(w.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn concurrent_scan_of_same_watch_is_skipped() {
+        with_deadline(concurrent_scan_of_same_watch_is_skipped_body);
+    }
+
+    fn concurrent_scan_of_same_watch_is_skipped_body() {
+        let env = env_with(vec![], "watch-concurrent");
+        let root = env.dir.join("C");
+        write(&root.join("a.mp4"), 10);
+        let w = env.svc.add_watched_folder(&root, opts()).unwrap();
+        let guard = env.svc.begin_scan(w.id).unwrap();
+        assert!(env.svc.begin_scan(w.id).is_none());
+        env.svc.scan_watched_folder(w.id).unwrap();
+        assert!(!env.svc.watch_scanned(w.id));
+        drop(guard);
+        env.svc.scan_watched_folder(w.id).unwrap();
+        assert!(env.svc.watch_scanned(w.id));
+        assert_eq!(batch_days(31, 15), 3);
+        assert_eq!(batch_days(0, 15), 1);
     }
 }

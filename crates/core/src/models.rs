@@ -175,6 +175,10 @@ pub struct WatchedFolder {
     pub options: WatchOptions,
     pub paused: bool,
     pub created_at: Timestamp,
+    /// New videos found above the batch threshold, waiting for "Upload all"; 0 when none.
+    pub pending_confirm: usize,
+    /// The user approved a large batch; the next scans enqueue everything that is ready.
+    pub bulk_approved: bool,
 }
 
 /// A local file seen in a watched folder. `enqueued` is false while its size is not yet stable.

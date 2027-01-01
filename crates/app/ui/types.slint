@@ -73,6 +73,8 @@ export struct SettingsData {
     default-made-for-kids: bool,
     default-title-from-filename: bool,
     default-folder-index: int,
+    confirm-threshold: string,
+    daily-allowance: string,
 }
 
 export struct ConnectionInfo {
@@ -93,6 +95,7 @@ export struct WatchItem {
     parent-names: [string],
     count-text: string,
     warning: string,
+    confirm-text: string,
 }
 
 export struct WatchCrumb {

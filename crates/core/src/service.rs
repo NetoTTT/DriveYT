@@ -10,7 +10,7 @@ use crate::folders::{FolderNode, apply_counts, breadcrumb, flatten_tree, subtree
 use crate::media::{MediaProbe, Mp4Probe};
 use crate::models::{
     FolderId, JobId, NewUploadJob, ProfileId, Timestamp, UploadJob, UploadState, Video, VideoId,
-    Visibility,
+    Visibility, WatchId,
 };
 use crate::queue::{Clock, LocalFs, QueueConfig, RealFs, SystemClock, UploadQueue};
 use crate::rate_limit::{ActionClass, RateLimiter};
@@ -22,7 +22,8 @@ mod bulk;
 mod watch;
 pub use bulk::{BulkEdit, BulkItemResult, BulkReport};
 pub use watch::{
-    WatchCounts, WatchDirEntry, WatchDirView, WatchFileRow, WatchFileStatus, watch_dir_view,
+    WatchCounts, WatchDirEntry, WatchDirView, WatchFileRow, WatchFileStatus, batch_days,
+    watch_dir_view, watch_scan_interval,
 };
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -40,6 +41,7 @@ pub enum ServiceEvent {
     ConnectionChanged(ConnectionStatus),
     BulkProgress { done: usize, total: usize },
     Error(String),
+    WatchScanned(WatchId),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -303,6 +305,7 @@ pub struct AppService {
     settings_store: Arc<Mutex<Store>>,
     connection: Mutex<ConnectionPoll>,
     probe: Arc<dyn MediaProbe>,
+    watch_rt: Mutex<watch::WatchRuntime>,
 }
 
 pub const CONNECTION_CHECK_INTERVAL_SECS: i64 = 30;
@@ -371,6 +374,7 @@ impl AppService {
             thumbnails: None,
             connection: Mutex::default(),
             probe: Arc::new(Mp4Probe),
+            watch_rt: Mutex::default(),
         }
     }
 

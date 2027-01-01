@@ -67,6 +67,8 @@ export component SettingsPage inherits VerticalLayout {
             default-made-for-kids: daud.current-index == 1,
             default-title-from-filename: dtff.checked,
             default-folder-index: dfolder.current-index,
+            confirm-threshold: cthr.text,
+            daily-allowance: dallow.text,
         }
     }
 
@@ -108,6 +110,8 @@ export component SettingsPage inherits VerticalLayout {
                 Field { label: "Target folder"; dfolder := Select { model: root.folder-names; current-index: root.settings.default-folder-index; horizontal-stretch: 1; } }
                 dtff := Check { text: "Title from file name"; checked: root.settings.default-title-from-filename; }
                 del := Check { text: "Delete local file after verified upload"; checked: root.settings.delete-local-default; }
+                Field { label: "Ask before queuing more than (videos)"; cthr := TextField { text: root.settings.confirm-threshold; mono: true; } }
+                Field { label: "Assumed YouTube uploads per day"; dallow := TextField { text: root.settings.daily-allowance; mono: true; } }
             }
             HorizontalLayout {
                 spacing: Theme.gap;

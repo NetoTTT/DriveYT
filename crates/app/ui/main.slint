@@ -49,6 +49,7 @@ export component MainWindow inherits Window {
     in property <[WatchFileItem]> watch-files;
     in property <[WatchCrumb]> watch-crumbs;
     in property <[WatchDirItem]> watch-dirs;
+    in property <int> watch-files-more;
     in-out property <int> uploads-tab: 0;
     in-out property <int> watch-filter: 0;
     in property <VideoDetails> details;
@@ -118,6 +119,8 @@ export component MainWindow inherits Window {
     callback remove-watch(int);
     callback watch-filter-changed(int);
     callback watch-open-dir(string);
+    callback confirm-watch(int, bool);
+    callback watch-show-more();
     callback retry-job(int);
     callback cancel-job(int);
     callback save-job(int, string, string, int, int);
@@ -259,6 +262,9 @@ export component MainWindow inherits Window {
                     watch-files: root.watch-files;
                     watch-crumbs: root.watch-crumbs;
                     watch-dirs: root.watch-dirs;
+                    watch-files-more: root.watch-files-more;
+                    confirm-watch(id, all) => { root.confirm-watch(id, all); }
+                    watch-show-more => { root.watch-show-more(); }
                     watch-open-dir(rel) => { root.watch-open-dir(rel); }
                     open-video(id) => { root.open-video(id, "watch"); }
                     tab <=> root.uploads-tab;

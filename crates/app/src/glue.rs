@@ -29,7 +29,8 @@ pub struct AppInfo {
 }
 
 const MIB: u64 = 1024 * 1024;
-const WATCH_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+const WATCH_SCAN_TICK: Duration = Duration::from_secs(5);
+const WATCH_ROWS_PAGE: usize = 300;
 
 fn settings_to_ui(s: &Settings, folder_ids: &[i64]) -> SettingsData {
     SettingsData {
@@ -49,6 +50,8 @@ fn settings_to_ui(s: &Settings, folder_ids: &[i64]) -> SettingsData {
         default_made_for_kids: s.default_made_for_kids,
         default_title_from_filename: s.default_title_from_filename,
         default_folder_index: vm::job_folder_index(folder_ids, s.default_folder_id),
+        confirm_threshold: s.watch_confirm_threshold.to_string().into(),
+        daily_allowance: s.daily_upload_allowance.to_string().into(),
     }
 }
 
@@ -82,6 +85,16 @@ fn settings_from_ui(d: &SettingsData, folder_ids: &[i64]) -> Result<Settings, St
         default_made_for_kids: d.default_made_for_kids,
         default_title_from_filename: d.default_title_from_filename,
         default_folder_id: vm::job_folder_at(folder_ids, d.default_folder_index),
+        watch_confirm_threshold: d
+            .confirm_threshold
+            .trim()
+            .parse()
+            .map_err(|_| "batch confirmation threshold must be a whole number".to_string())?,
+        daily_upload_allowance: d
+            .daily_allowance
+            .trim()
+            .parse()
+            .map_err(|_| "uploads per day must be a whole number".to_string())?,
     })
 }
 
@@ -142,6 +155,7 @@ struct UiState {
     watch_ids: Vec<i64>,
     watch_filter: i32,
     watch_dir: String,
+    watch_shown: usize,
     folder_tree: Vec<driveyt_core::FolderNode>,
 }
 
@@ -620,6 +634,11 @@ impl Ctx {
                 .iter()
                 .filter(|f| f.status == driveyt_core::WatchFileStatus::Waiting)
                 .count();
+            let count_text = if current && !self.service.watch_scanned(wf.id) {
+                "Scanning...".to_string()
+            } else {
+                format!("{} files, {waiting} waiting", files.len())
+            };
             let name = Path::new(&wf.path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -649,14 +668,21 @@ impl Ctx {
                 delete_local: wf.options.delete_local_after,
                 parent_index,
                 parent_names: model(choices.into_iter().map(|c| c.1.into()).collect()),
-                count_text: format!("{} files, {waiting} waiting", files.len()).into(),
+                count_text: count_text.into(),
                 warning: warning.into(),
+                confirm_text: self
+                    .service
+                    .watch_batch_notice(wf)
+                    .unwrap_or_default()
+                    .into(),
             });
             if current {
                 let dir = self.state.borrow().watch_dir.clone();
                 view = Some(driveyt_core::watch_dir_view(&name, &files, &dir));
             }
         }
+        let shown = self.state.borrow().watch_shown.max(WATCH_ROWS_PAGE);
+        let mut more = 0;
         let (crumbs, dirs, files) = match view {
             Some(v) => {
                 self.state.borrow_mut().watch_dir =
@@ -678,10 +704,15 @@ impl Ctx {
                         rel: d.rel_path.into(),
                     })
                     .collect();
-                let files = v
+                let matching: Vec<_> = v
                     .files
                     .into_iter()
                     .filter(|f| vm::watch_file_matches(f, filter))
+                    .collect();
+                more = matching.len().saturating_sub(shown).min(WATCH_ROWS_PAGE);
+                let files = matching
+                    .into_iter()
+                    .take(shown)
                     .map(|f| {
                         let (text, tone) = vm::watch_file_status(&f);
                         WatchFileItem {
@@ -704,6 +735,14 @@ impl Ctx {
         w.set_watch_crumbs(model(crumbs));
         w.set_watch_dirs(model(dirs));
         w.set_watch_files(model(files));
+        w.set_watch_files_more(more as i32);
+    }
+
+    fn scan_watches_in_background(&self) {
+        let svc = self.service.clone();
+        std::thread::spawn(move || {
+            let _ = svc.scan_due_watched_folders();
+        });
     }
 
     fn add_watches(&self, dirs: Vec<PathBuf>) {
@@ -729,7 +768,7 @@ impl Ctx {
                 w.set_uploads_tab(total as i32);
             }
             self.load_watches();
-            let _ = self.service.scan_watched_folders();
+            self.scan_watches_in_background();
             self.status(format!("Watching {added} folder(s)"));
         }
     }
@@ -778,6 +817,7 @@ impl Ctx {
                 }
             }
             ServiceEvent::Error(e) => self.status(format!("Error: {e}")),
+            ServiceEvent::WatchScanned(_) => self.load_watches(),
         }
     }
 
@@ -1290,12 +1330,14 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
     window.on_uploads_tab_changed(|_| {
         with_ctx(|c| {
             c.state.borrow_mut().watch_dir.clear();
+            c.state.borrow_mut().watch_shown = 0;
             c.load_watches();
         })
     });
     window.on_watch_open_dir(|rel| {
         with_ctx(|c| {
             c.state.borrow_mut().watch_dir = rel.to_string();
+            c.state.borrow_mut().watch_shown = 0;
             c.load_watches();
         })
     });
@@ -1333,6 +1375,28 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
     window.on_set_watch_paused(|id, paused| {
         with_ctx(|c| {
             let _ = c.report(c.service.set_watch_paused(c.watch_id(id), paused));
+            c.scan_watches_in_background();
+        })
+    });
+    window.on_confirm_watch(|id, upload_all| {
+        with_ctx(|c| {
+            if c.report(c.service.confirm_watch_batch(c.watch_id(id), upload_all))
+                .is_some()
+            {
+                c.status(if upload_all {
+                    "Queuing the whole folder; the daily limit spreads uploads over days"
+                } else {
+                    "Watch kept paused; nothing was queued"
+                });
+                c.scan_watches_in_background();
+            }
+        })
+    });
+    window.on_watch_show_more(|| {
+        with_ctx(|c| {
+            let shown = c.state.borrow().watch_shown.max(WATCH_ROWS_PAGE);
+            c.state.borrow_mut().watch_shown = shown + WATCH_ROWS_PAGE;
+            c.load_watches();
         })
     });
     window.on_remove_watch(|id| {
@@ -1449,12 +1513,12 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
 
     let svc = service.clone();
     rt.spawn(async move {
-        let mut last_scan = std::time::Instant::now() - WATCH_SCAN_INTERVAL;
+        let mut last_scan = std::time::Instant::now() - WATCH_SCAN_TICK;
         loop {
-            if last_scan.elapsed() >= WATCH_SCAN_INTERVAL {
+            if last_scan.elapsed() >= WATCH_SCAN_TICK {
                 last_scan = std::time::Instant::now();
                 let s = svc.clone();
-                let _ = tokio::task::spawn_blocking(move || s.scan_watched_folders()).await;
+                tokio::task::spawn_blocking(move || s.scan_due_watched_folders());
             }
             let worked = svc.run_queue_tick().await.unwrap_or(0);
             svc.poll_connection().await;

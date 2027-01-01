@@ -18,7 +18,10 @@ component WatchPanel inherits VerticalLayout {
     in property <[WatchFileItem]> files;
     in property <[WatchCrumb]> crumbs;
     in property <[WatchDirItem]> dirs;
+    in property <int> files-more;
     in-out property <int> file-filter;
+    callback confirm(int, bool);
+    callback show-more();
     callback save(int, int, bool, bool, bool, int);
     callback set-paused(int, bool);
     callback remove(int);
@@ -26,6 +29,13 @@ component WatchPanel inherits VerticalLayout {
     callback open-dir(string);
     callback open-video(string);
     spacing: Theme.gap-lg;
+
+    if root.watch.confirm-text != "": Notice {
+        tone: Theme.yellow;
+        Text { text: root.watch.confirm-text; color: Theme.ink; font-weight: 700; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+        VerticalLayout { alignment: center; Button { text: "Upload all"; primary: true; clicked => { root.confirm(root.watch.id, true); } } }
+        VerticalLayout { alignment: center; Button { text: "Keep paused"; clicked => { root.confirm(root.watch.id, false); } } }
+    }
 
     if root.watch.warning != "": Notice {
         tone: Theme.yellow;
@@ -129,6 +139,11 @@ component WatchPanel inherits VerticalLayout {
                         if f.video-id != "": VerticalLayout { alignment: center; LabeledIcon { glyph: "p"; tip: "Open on YouTube"; clicked => { root.open-video(f.video-id); } } }
                     }
                 }
+                if root.files-more > 0: HorizontalLayout {
+                    padding: Theme.gap;
+                    alignment: center;
+                    Button { text: "Show " + root.files-more + " more"; clicked => { root.show-more(); } }
+                }
             }
         }
     }
@@ -156,7 +171,10 @@ export component UploadsPage inherits VerticalLayout {
     in property <[WatchFileItem]> watch-files;
     in property <[WatchCrumb]> watch-crumbs;
     in property <[WatchDirItem]> watch-dirs;
+    in property <int> watch-files-more;
     in-out property <int> tab: 0;
+    callback confirm-watch(int, bool);
+    callback watch-show-more();
     in-out property <int> watch-filter: 0;
     callback tab-changed(int);
     callback add-watch();
@@ -199,12 +217,29 @@ export component UploadsPage inherits VerticalLayout {
         }
     }
 
+    if root.tab == 0: VerticalLayout {
+        for w in root.watches: VerticalLayout {
+            if w.confirm-text != "": VerticalLayout {
+                padding-bottom: Theme.gap-lg;
+                Notice {
+        tone: Theme.yellow;
+        Text { text: w.confirm-text; color: Theme.ink; font-weight: 700; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+        VerticalLayout { alignment: center; Button { text: "Upload all"; primary: true; clicked => { root.confirm-watch(w.id, true); } } }
+        VerticalLayout { alignment: center; Button { text: "Keep paused"; clicked => { root.confirm-watch(w.id, false); } } }
+    }
+            }
+        }
+    }
+
     if root.tab > 0: WatchPanel {
         vertical-stretch: 1;
         watch: root.watches[root.tab - 1];
         files: root.watch-files;
         crumbs: root.watch-crumbs;
         dirs: root.watch-dirs;
+        files-more: root.watch-files-more;
+        confirm(id, all) => { root.confirm-watch(id, all); }
+        show-more => { root.watch-show-more(); }
         open-dir(rel) => { root.watch-open-dir(rel); }
         open-video(id) => { root.open-video(id); }
         file-filter <=> root.watch-filter;

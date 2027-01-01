@@ -5,7 +5,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::*;
 
 const WATCH_COLS: &str = "id, profile_id, path, folder_id, parent_folder_id, visibility,
-    made_for_kids, title_from_filename, delete_local_after, paused, created_at";
+    made_for_kids, title_from_filename, delete_local_after, paused, created_at, pending_confirm, bulk_approved";
 
 const FILE_COLS: &str =
     "id, watch_id, rel_path, size, mtime, enqueued, job_id, video_id, last_state";
@@ -25,6 +25,8 @@ fn watch_row(r: &Row) -> rusqlite::Result<WatchedFolder> {
         },
         paused: r.get(9)?,
         created_at: r.get(10)?,
+        pending_confirm: r.get::<_, i64>(11)?.max(0) as usize,
+        bulk_approved: r.get(12)?,
     })
 }
 
@@ -99,8 +101,8 @@ impl Store {
     pub fn update_watch(&self, w: &WatchedFolder) -> CoreResult<()> {
         self.conn.execute(
             "UPDATE watched_folders SET folder_id = ?2, parent_folder_id = ?3, visibility = ?4,
-             made_for_kids = ?5, title_from_filename = ?6, delete_local_after = ?7, paused = ?8
-             WHERE id = ?1",
+             made_for_kids = ?5, title_from_filename = ?6, delete_local_after = ?7, paused = ?8,
+             pending_confirm = ?9, bulk_approved = ?10 WHERE id = ?1",
             params![
                 w.id,
                 w.folder_id,
@@ -109,10 +111,20 @@ impl Store {
                 w.options.made_for_kids,
                 w.options.title_from_filename,
                 w.options.delete_local_after,
-                w.paused
+                w.paused,
+                w.pending_confirm as i64,
+                w.bulk_approved
             ],
         )?;
         Ok(())
+    }
+
+    /// Runs `f` in one transaction; committed only when it succeeds.
+    pub fn in_tx<T>(&self, f: impl FnOnce(&Store) -> CoreResult<T>) -> CoreResult<T> {
+        let tx = self.conn.unchecked_transaction()?;
+        let out = f(self)?;
+        tx.commit()?;
+        Ok(out)
     }
 
     pub fn delete_watch(&self, id: WatchId) -> CoreResult<()> {

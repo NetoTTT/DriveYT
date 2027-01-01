@@ -143,6 +143,10 @@ CREATE TABLE watch_files (
     UNIQUE (watch_id, rel_path)
 );
 "#,
+    r#"
+ALTER TABLE watched_folders ADD COLUMN pending_confirm INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE watched_folders ADD COLUMN bulk_approved INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 mod watch;
