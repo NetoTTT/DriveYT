@@ -1,26 +1,45 @@
-# DriveYT architecture (proposal)
+# DriveYT architecture
 
-DriveYT uses a YouTube channel as storage for a local folder. It does not use the YouTube Data API (and its quota). Instead, the Rust app drives the **user's own browser session** on YouTube Studio and calls Studio's internal `youtubei/v1/*` endpoints from inside the page, so everything runs on the user's account, cookies and limits. Source material: [studio/README.md](studio/README.md).
+DriveYT is a native desktop wrapper around YouTube Studio that treats a channel as a video drive: a batch upload queue, optional safe deletion of local files after processing is confirmed, virtual folders (optionally mirrored to playlists), a paged/filtered/sorted video list, and single or bulk editing of details, thumbnails and visibility. It does not use the YouTube Data API. The app drives the **user's own browser session** on YouTube Studio and calls Studio's internal `youtubei/v1/*` endpoints from inside the page. Source material: [studio/README.md](studio/README.md).
 
 ## 1. Components
 
 ```
-+-------------------- DriveYT (Rust) ---------------------+
-| UI (tray/TUI)  | Scheduler/Queue | Store (SQLite)        |
-|                |  rate limiter   | folders, files, jobs  |
-|        Studio Driver (trait)                              |
-|   CdpDriver (chromiumoxide)  |  WebviewDriver (wry)      |
-+------------------------------|---------------------------+
-               | CDP / IPC     |
-     user's Chrome profile  or embedded WebView2 profile
-               |
-        studio.youtube.com  ->  youtubei/v1/*, upload.youtube.com
++---------------- crates/app (Slint, thin) ----------------+
+|  ui/pages/*.slint  ui/components/*.slint   glue.rs        |
++--------------------------|-------------------------------+
+                           v  AppService facade + view models
++---------------- crates/core (pure domain) ---------------+
+| queue state machine | Store (SQLite) | RateLimiter        |
+| verification/deletion rules | folders | settings          |
+| StudioDriver trait (async)  | MockDriver                  |
++--------------------------|-------------------------------+
+                           v
++---------------- crates/studio ---------------------------+
+| CdpStudioDriver (chromiumoxide) | payloads.rs | bridge.js |
+| ChromeLaunch helper | HTTP thumbnail fetcher              |
++--------------------------|-------------------------------+
+                  CDP on 127.0.0.1
+        dedicated Chrome profile -> studio.youtube.com
 ```
 
-- **StudioDriver trait**: `preflight()`, `list_videos(filter, page)`, `upload(file, meta) -> VideoId`, `update_metadata`, `get_status(ids)`, `delete(id)`, `playlist_*`. Two backends share it.
-- **CdpDriver** (primary): `chromiumoxide` connects to the user's Chrome started with `--remote-debugging-port` (or launches Chrome with a dedicated `--user-data-dir` the user signs into once). It opens/keeps one Studio tab and runs JS via `Runtime.evaluate`.
-- **WebviewDriver** (fallback): embedded WebView2/WebKit via `wry` with a persistent profile; user signs in inside the app. One shared environment per profile (lesson from YTune).
-- **In-page bridge**: a small injected JS module (`window.__driveyt`) that wraps `fetch` to `youtubei/v1/*` using `ytcfg` (`INNERTUBE_API_KEY`, `INNERTUBE_CONTEXT`, delegation context). The page adds cookies and SAPISIDHASH itself, and any botguard attestation stays inside the page. Rust never reads or stores tokens.
+- **core** has no UI or browser dependencies. `AppService` is the only API the UI uses; it returns view-model friendly data (`viewmodel.rs`). Bulk operations live in `service/bulk.rs`.
+- **StudioDriver trait**: preflight, list/get videos, resumable upload, create video, metadata and thumbnail updates, delete, playlist create/delete/list/add/remove. `MockDriver` implements it for tests and `--mock` runs.
+- **CdpStudioDriver**: connects to a Chrome started with `--remote-debugging-port`, keeps one Studio tab and runs the bridge via `Runtime.evaluate`. All request bodies are built in `payloads.rs` and parsed leniently (serde defaults, unknown fields ignored).
+- **In-page bridge** (`window.__driveyt`): wraps `fetch` to `youtubei/v1/*` using `ytcfg`; the page adds cookies and SAPISIDHASH itself. Rust never reads or stores tokens.
+- **app** only holds `.slint` files and glue, so the UI can be redesigned without touching core or studio.
+- A WebView-based driver remains a possible future backend; it is not implemented.
+
+## Running modes
+
+- `--mock`: 137 fake videos, in-memory store, no network.
+- `--cdp <url>` or `DRIVEYT_CDP=<url>`: Studio mode against a DevTools endpoint (default `http://127.0.0.1:9222`).
+- No flag: backend and URL from saved settings.
+- Settings has a **Launch Chrome** helper (`crates/studio/src/launch.rs`) that starts Chrome with `--remote-debugging-port`, `--remote-debugging-address=127.0.0.1` and a dedicated `--user-data-dir` (default `<data dir>/chrome-profile`), opening Studio. The user's normal Chrome profile is never driven.
+
+## Data location
+
+`%APPDATA%\DriveYT` (fallback `$HOME/DriveYT`): `driveyt.db` (SQLite), `thumbnails/`, `chrome-profile/`. Mock mode keeps only settings on disk.
 
 ## 2. Session and auth
 
@@ -52,27 +71,17 @@ Local deletion is optional and never immediate. Follow upload-completion-signals
 - checks summary `COMPLETED`; no `processingProgress`
 - `lengthSeconds` within about 1 s of local duration
 - not `FAILED`/`REJECTED`, not missing
-Optional strong mode: download via the row's `downloadUrl` and compare duration/size (hash only if the original is served byte-exact, open question). Deletion moves the file to the OS recycle bin first; a grace period (default 24 h) before it counts as gone. Poll backoff: 30 s, 1 min, 5 min, then every 15 min, max 48 h before flagging.
+Optional strong mode: download via the row's `downloadUrl` and compare duration/size (hash only if the original is served byte-exact, open question). Deletion is decided by `DeletionPolicy`: only for jobs with local delete enabled, only after `verified_at` + grace period (default 24 h), only if a fresh channel read still verifies and the local size still matches, and into the OS recycle bin by default (configurable). Poll backoff: 30 s, 1 min, 5 min, then every 15 min, max 48 h before flagging.
 
-## 5. Local metadata store (SQLite)
+## 5. Local store (SQLite)
 
-```sql
-profile(id, channel_id, datasync_prefix, channel_name, created_at)
-folder(id, profile_id, local_path, playlist_id NULL, privacy, delete_after_verify BOOL)
-file(id, folder_id, rel_path, size, mtime, sha256, duration_s, state, video_id NULL,
-     frontend_upload_id, upload_url NULL, committed_offset, last_error, updated_at)
-video(video_id PK, profile_id, title, status, sd_status, hd_status, checks_status,
-      length_s, draft, last_seen_at, raw_json)
-job_event(id, file_id, ts, from_state, to_state, detail)
-rate_bucket(key, tokens, refreshed_at)
-```
-- Folder structure maps to playlists (one per folder) and a machine-readable tag block in the description, e.g. `driveyt:v1 path=<rel_path> sha256=<hash>`, so the DB can be rebuilt from the channel (reconcile by listing all videos and parsing the block).
-- `rel_path` + `sha256` dedupe re-uploads; a changed file becomes a new version video.
-- WAL mode, migrations via `rusqlite_migration` or `sqlx`.
+Tables: `profiles`, `folders` (virtual tree, optional mirrored playlist), `videos` (cached channel rows), `folder_videos`, `upload_jobs` (state, upload URL, committed offset, per-job metadata, delete flag, verification timestamps), `job_events`, `playlist_mirror`, `rate_state` (persisted limiter buckets and daily count), `settings`. See `crates/core/src/store.rs`.
+
+Folders are app-level: a video can be filed in folders without changing anything on YouTube. When mirroring is enabled for a folder, DriveYT creates a playlist and keeps its items in sync with the folder contents.
 
 ## 6. Rate limiting
 
-- Token buckets per action class: reads (list/status) e.g. 30/min, writes (metadata/playlist) 10/min, createvideo/upload start e.g. 1 per 2-5 min, deletes 5/min. Jitter on all.
+- Token buckets per action class (defaults): reads 30/min, writes 10/min, upload start 1 per 3 min, deletes 5/min, up to 20 s jitter, daily upload cap 50. State is persisted in `rate_state`.
 - Respect YouTube's own daily upload limit: on limit error (upload-errors-and-limits.md) set `blocked_limit` until the next day, never retry in a loop.
 - Exponential backoff with cap on 429/5xx; stop the whole queue after N consecutive failures.
 - Human-like pacing and the single tab keep behavior close to a user working in Studio.
@@ -93,9 +102,8 @@ rate_bucket(key, tokens, refreshed_at)
 - **Account security**: CDP port exposes the whole browser profile to local processes. Bind to localhost, prefer a dedicated Chrome profile, close the port when idle.
 - **Limits**: daily upload caps and the 15-minute cap on unverified accounts.
 
-## 9. Next steps
+## 9. Status and unverified parts
 
-1. Observe one consented real upload to confirm protocol, headers, enums (studio open questions).
-2. Spike: chromiumoxide attaches, preflight, `list_creator_videos` via bridge.
-3. Spike byte transfer option (a) vs (b).
-4. SQLite schema + queue state machine, then verification and reconcile.
+Implemented and tested against `MockDriver` and fixture JSON: queue, verification, deletion, rate limiting, folders and playlist mirror, bulk edit, thumbnails, settings, Chrome launch.
+
+Not yet verified against a real Studio session: the resumable upload protocol and headers, `createvideo` body/response, metadata and thumbnail update bodies, delete endpoint, playlist endpoints, processing progress fields, and error/limit enums. The full list is in [studio/unverified.md](studio/unverified.md). These must be confirmed with a consented capture before trusting writes on a real channel.
