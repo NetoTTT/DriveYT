@@ -7,6 +7,7 @@ use crate::deletion::{DeleteDecision, DeletionPolicy};
 use crate::driver::{StudioDriver, UploadRequest, VideoMetadata};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{JobId, ProfileId, Timestamp, UploadJob, UploadState};
+use crate::rate_limit::{ActionClass, Denied, RateLimiter, RateLimits};
 use crate::store::{self, Store};
 use crate::verification::{LocalContext, Verdict, VerificationRules, evaluate};
 
@@ -55,6 +56,7 @@ pub struct QueueConfig {
     pub poll_interval_secs: i64,
     pub verification: VerificationRules,
     pub deletion: DeletionPolicy,
+    pub rate_limits: RateLimits,
 }
 
 impl Default for QueueConfig {
@@ -67,6 +69,7 @@ impl Default for QueueConfig {
             poll_interval_secs: 30,
             verification: VerificationRules::default(),
             deletion: DeletionPolicy::default(),
+            rate_limits: RateLimits::default(),
         }
     }
 }
@@ -92,6 +95,7 @@ pub struct UploadQueue {
     clock: Arc<dyn Clock>,
     config: QueueConfig,
     in_flight: Mutex<HashSet<JobId>>,
+    limiter: Arc<RateLimiter>,
 }
 
 impl UploadQueue {
@@ -103,7 +107,51 @@ impl UploadQueue {
         clock: Arc<dyn Clock>,
         config: QueueConfig,
     ) -> Self {
-        Self { profile, store, driver, fs, clock, config, in_flight: Mutex::default() }
+        let limiter = Arc::new(RateLimiter::new(config.rate_limits.clone()));
+        Self { profile, store, driver, fs, clock, config, in_flight: Mutex::default(), limiter }
+    }
+
+    /// Shares a limiter with other callers (e.g. the service's read/write actions).
+    pub fn with_limiter(mut self, limiter: Arc<RateLimiter>) -> Self {
+        self.limiter = limiter;
+        self
+    }
+
+    pub fn limiter(&self) -> &Arc<RateLimiter> {
+        &self.limiter
+    }
+
+    /// Consumes a token or returns the time the job should wait until.
+    fn acquire(&self, job: &UploadJob, class: ActionClass) -> CoreResult<Option<Timestamp>> {
+        match self.limiter.try_acquire(class, self.clock.now()) {
+            Ok(()) => Ok(None),
+            Err(d) => {
+                if let Denied::DailyLimit(_) = d {
+                    self.event(job.id, "daily_limit", class.as_str())?;
+                }
+                Ok(Some(d.at()))
+            }
+        }
+    }
+
+    /// Returns jobs blocked by the daily limit to their previous state once the block expires.
+    pub fn release_expired_limits(&self) -> CoreResult<usize> {
+        let now = self.clock.now();
+        if self.limiter.is_daily_blocked(now).is_some() {
+            return Ok(0);
+        }
+        let jobs = self.with_store(|s| s.list_jobs(self.profile, Some(UploadState::BlockedLimit)))?;
+        let mut n = 0;
+        for mut j in jobs.into_iter().filter(|j| j.next_attempt_at > 0 && j.next_attempt_at <= now) {
+            j.state = j.resume_state.take().unwrap_or(UploadState::Queued);
+            j.next_attempt_at = 0;
+            j.attempts = 0;
+            j.error = None;
+            self.save(&mut j)?;
+            self.event(j.id, "state", j.state.as_str())?;
+            n += 1;
+        }
+        Ok(n)
     }
 
     pub fn config(&self) -> &QueueConfig {
@@ -139,6 +187,7 @@ impl UploadQueue {
 
     /// Advances up to `max_concurrent` jobs until each one finishes, blocks or has to wait.
     pub async fn tick(&self) -> CoreResult<usize> {
+        self.release_expired_limits()?;
         let jobs = self.runnable_jobs()?;
         {
             let mut busy = self.in_flight.lock().unwrap();
@@ -160,7 +209,14 @@ impl UploadQueue {
     /// Next time any waiting job becomes runnable, if any.
     pub fn next_wakeup(&self) -> CoreResult<Option<Timestamp>> {
         let jobs = self.with_store(|s| s.list_jobs(self.profile, None))?;
-        Ok(jobs.iter().filter(|j| !j.is_finished() && !j.state.is_blocked()).map(|j| j.next_attempt_at).min())
+        Ok(jobs
+            .iter()
+            .filter(|j| {
+                !j.is_finished()
+                    && (!j.state.is_blocked() || (j.state == UploadState::BlockedLimit && j.next_attempt_at > 0))
+            })
+            .map(|j| j.next_attempt_at)
+            .min())
     }
 
     async fn run_job(&self, id: JobId) -> CoreResult<()> {
@@ -206,6 +262,7 @@ impl UploadQueue {
                 job.state = if matches!(err, CoreError::AuthRequired) {
                     UploadState::BlockedAuth
                 } else {
+                    job.next_attempt_at = self.limiter.block_daily(now);
                     UploadState::BlockedLimit
                 };
             }
@@ -242,6 +299,9 @@ impl UploadQueue {
                 if size == 0 {
                     return Err(CoreError::Invalid("local file is empty".into()));
                 }
+                if let Some(at) = self.acquire(job, ActionClass::UploadStart)? {
+                    return Ok(Step::Wait(at));
+                }
                 let req = UploadRequest { path: job.path.clone(), file_size: size, title: job.title.clone() };
                 let session = self.driver.start_upload(&req).await?;
                 job.file_size = Some(size);
@@ -259,6 +319,9 @@ impl UploadQueue {
                     description: job.description.clone(),
                     visibility: job.visibility,
                 };
+                if let Some(at) = self.acquire(job, ActionClass::Write)? {
+                    return Ok(Step::Wait(at));
+                }
                 self.driver.set_metadata(&id, &meta).await?;
                 job.state = UploadState::MetadataSet;
                 Ok(Step::Continue)
@@ -270,6 +333,9 @@ impl UploadQueue {
             UploadState::Processing => {
                 let id =
                     job.video_id.clone().ok_or_else(|| CoreError::Invalid("processing job has no video id".into()))?;
+                if let Some(at) = self.acquire(job, ActionClass::Read)? {
+                    return Ok(Step::Wait(at));
+                }
                 let info = self.driver.processing_status(&id).await?;
                 match evaluate(&info, &self.config.verification, &self.local_context(job)) {
                     Verdict::Verified => {
@@ -316,6 +382,9 @@ impl UploadQueue {
             return Ok(Step::Wait(due));
         }
         let id = job.video_id.clone().ok_or_else(|| CoreError::Invalid("verified job has no video id".into()))?;
+        if let Some(at) = self.acquire(job, ActionClass::Read)? {
+            return Ok(Step::Wait(at));
+        }
         let fresh = match self.driver.processing_status(&id).await {
             Ok(info) => Some(evaluate(&info, &self.config.verification, &self.local_context(job))),
             Err(CoreError::NotFound(_)) => None,
@@ -379,6 +448,9 @@ impl UploadQueue {
     }
 
     pub fn unblock(&self, state: UploadState) -> CoreResult<usize> {
+        if state == UploadState::BlockedLimit {
+            self.limiter.clear_daily_block();
+        }
         let jobs = self.with_store(|s| s.list_jobs(self.profile, Some(state)))?;
         for mut j in jobs.iter().cloned() {
             j.state = j.resume_state.take().unwrap_or(UploadState::Queued);
@@ -395,6 +467,9 @@ impl UploadQueue {
         let mut j = self.with_store(|s| s.get_job(id))?;
         if !matches!(j.state, UploadState::Failed | UploadState::BlockedAuth | UploadState::BlockedLimit) {
             return Err(CoreError::Invalid(format!("job {id} is not failed or blocked")));
+        }
+        if j.state == UploadState::BlockedLimit {
+            self.limiter.clear_daily_block();
         }
         j.state = match j.resume_state.take() {
             Some(s) if !s.is_terminal() && !s.is_blocked() => s,
@@ -521,7 +596,88 @@ mod tests {
     }
 
     fn cfg() -> QueueConfig {
-        QueueConfig { deletion: DeletionPolicy { grace_period_secs: 0, ..Default::default() }, ..Default::default() }
+        QueueConfig {
+            deletion: DeletionPolicy { grace_period_secs: 0, ..Default::default() },
+            rate_limits: RateLimits::unlimited(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn upload_start_bucket_spaces_out_uploads() {
+        use crate::rate_limit::BucketSpec;
+        let env = Env::new(MockDriver::default(), &[("a", 4), ("b", 4)]);
+        let limits = RateLimits::unlimited().with(ActionClass::UploadStart, BucketSpec::new(1, 120));
+        let q = env.queue(QueueConfig { rate_limits: limits, ..cfg() });
+        let a = env.add("a", false);
+        let b = env.add("b", false);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(a).state, UploadState::Verified);
+        let jb = env.job(b);
+        assert_eq!((jb.state, jb.next_attempt_at, jb.attempts), (UploadState::Queued, 120, 0));
+        assert_eq!(env.driver.calls(MockOp::Start), 1);
+        assert_eq!(q.next_wakeup().unwrap(), Some(120));
+        env.clock.advance(119);
+        assert_eq!(block(q.tick()).unwrap(), 0);
+        env.clock.advance(1);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(b).state, UploadState::Verified);
+    }
+
+    #[test]
+    fn read_bucket_delays_processing_polls() {
+        use crate::rate_limit::BucketSpec;
+        let env = Env::new(MockDriver::default().with_polls(3), &[("a", 4)]);
+        let limits = RateLimits::unlimited().with(ActionClass::Read, BucketSpec::new(1, 100));
+        let q = env.queue(QueueConfig { poll_interval_secs: 10, rate_limits: limits, ..cfg() });
+        let a = env.add("a", false);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(a).next_attempt_at, 10);
+        env.clock.advance(10);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(a).next_attempt_at, 100);
+        assert_eq!(env.job(a).state, UploadState::Processing);
+    }
+
+    #[test]
+    fn local_daily_cap_waits_until_next_day() {
+        use crate::rate_limit::SECS_PER_DAY;
+        let env = Env::new(MockDriver::default(), &[("a", 4), ("b", 4)]);
+        let mut limits = RateLimits::unlimited();
+        limits.daily_uploads = Some(1);
+        let q = env.queue(QueueConfig { rate_limits: limits, ..cfg() });
+        let a = env.add("a", false);
+        let b = env.add("b", false);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(a).state, UploadState::Verified);
+        assert_eq!(env.job(b).next_attempt_at, SECS_PER_DAY);
+        assert_eq!(q.limiter().daily_status(0).used, 1);
+        env.clock.advance(SECS_PER_DAY);
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(b).state, UploadState::Verified);
+    }
+
+    #[test]
+    fn reported_limit_blocks_all_uploads_and_auto_releases_next_day() {
+        use crate::rate_limit::SECS_PER_DAY;
+        let env = Env::new(MockDriver::default(), &[("a", 4), ("b", 4)]);
+        let q = env.queue(QueueConfig { max_concurrent: 1, ..cfg() });
+        let a = env.add("a", false);
+        let b = env.add("b", false);
+        env.driver.fail_next(MockOp::Start, MockFailure::Limit);
+        block(q.tick()).unwrap();
+        let ja = env.job(a);
+        assert_eq!((ja.state, ja.next_attempt_at), (UploadState::BlockedLimit, SECS_PER_DAY));
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(b).state, UploadState::Queued);
+        assert_eq!(env.job(b).next_attempt_at, SECS_PER_DAY);
+        assert_eq!(env.driver.calls(MockOp::Start), 1);
+        assert_eq!(q.next_wakeup().unwrap(), Some(SECS_PER_DAY));
+        env.clock.advance(SECS_PER_DAY);
+        block(q.tick()).unwrap();
+        block(q.tick()).unwrap();
+        assert_eq!(env.job(a).state, UploadState::Verified);
+        assert_eq!(env.job(b).state, UploadState::Verified);
     }
 
     fn block<F: std::future::Future>(f: F) -> F::Output {
