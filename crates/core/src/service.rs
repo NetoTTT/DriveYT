@@ -15,6 +15,9 @@ use crate::queue::{Clock, LocalFs, QueueConfig, RealFs, SystemClock, UploadQueue
 use crate::rate_limit::{ActionClass, RateLimiter};
 use crate::store::{Store, VideoQuery, VideoSort};
 
+mod bulk;
+pub use bulk::{BulkItemResult, BulkReport};
+
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "avi", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "3gp", "ts", "mts",
     "m2ts", "ogv",
@@ -876,7 +879,7 @@ mod tests {
     use crate::driver::{MockDriver, MockOp};
     use std::sync::atomic::AtomicI64;
 
-    struct TestClock(AtomicI64);
+    pub(super) struct TestClock(AtomicI64);
     impl Clock for TestClock {
         fn now(&self) -> Timestamp {
             self.0.load(Ordering::SeqCst)
@@ -895,9 +898,9 @@ mod tests {
         }
     }
 
-    struct Env {
-        svc: AppService,
-        driver: Arc<MockDriver>,
+    pub(super) struct Env {
+        pub(super) svc: AppService,
+        pub(super) driver: Arc<MockDriver>,
         clock: Arc<TestClock>,
         dir: PathBuf,
     }
@@ -908,7 +911,7 @@ mod tests {
         }
     }
 
-    fn env_with(videos: Vec<Video>, tag: &str) -> Env {
+    pub(super) fn env_with(videos: Vec<Video>, tag: &str) -> Env {
         let mut d = MockDriver::default().with_chunk_size(1 << 20);
         d.videos = videos;
         let driver = Arc::new(d);
@@ -934,7 +937,7 @@ mod tests {
         }
     }
 
-    fn sample() -> Vec<Video> {
+    pub(super) fn sample() -> Vec<Video> {
         vec![
             video("a", "Alpha trip", Visibility::Public, 30, 5),
             video("b", "beta vlog", Visibility::Private, 10, 50),
@@ -942,7 +945,7 @@ mod tests {
         ]
     }
 
-    fn block<F: std::future::Future>(f: F) -> F::Output {
+    pub(super) fn block<F: std::future::Future>(f: F) -> F::Output {
         futures::executor::block_on(f)
     }
 

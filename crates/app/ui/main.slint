@@ -25,6 +25,18 @@ export component MainWindow inherits Window {
     in property <VideoDetails> details;
     in property <bool> has-selection;
     in property <string> status-text;
+    in property <int> selection-count;
+    in property <bool> page-all-checked;
+    in property <[string]> folder-names;
+
+    callback toggle-check <=> list.toggle-check;
+    callback check-page <=> list.check-page;
+    callback bulk-add <=> list.bulk-add;
+    callback bulk-move <=> list.bulk-move;
+    callback bulk-remove <=> list.bulk-remove;
+    callback bulk-visibility <=> list.bulk-visibility;
+    callback bulk-delete <=> list.bulk-delete;
+    callback clear-selection <=> list.clear-selection;
 
     callback select-folder <=> sidebar.select-folder;
     callback create-folder <=> sidebar.create-folder;
@@ -66,6 +78,10 @@ export component MainWindow inherits Window {
                 page-count: root.page-count;
                 total-text: root.total-text;
                 busy: root.busy;
+                selection-count: root.selection-count;
+                page-all-checked: root.page-all-checked;
+                folder-names: root.folder-names;
+                in-folder: root.selected-folder >= 0;
             }
             VerticalLayout {
                 width: 320px;

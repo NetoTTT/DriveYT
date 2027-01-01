@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -7,7 +8,8 @@ use std::time::Duration;
 use driveyt_core::driver::VideoMetadata;
 use driveyt_core::models::{UploadState, Visibility};
 use driveyt_core::{
-    AppService, CoreResult, EnqueueOptions, PlaylistLink, ServiceEvent, VideoListRequest, VideoSort,
+    AppService, BulkReport, CoreResult, EnqueueOptions, PlaylistLink, ServiceEvent,
+    VideoListRequest, VideoSort,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tokio::runtime::Handle;
@@ -32,6 +34,9 @@ struct UiState {
     request: VideoListRequest,
     selected: Option<String>,
     linked: Vec<i64>,
+    checked: BTreeSet<String>,
+    page_ids: Vec<String>,
+    folder_ids: Vec<i64>,
 }
 
 fn visibility_at(i: i32) -> Visibility {
@@ -97,6 +102,15 @@ impl Ctx {
                 .filter(|n| n.playlist_id.is_some())
                 .map(|n| n.id)
                 .collect();
+            {
+                let mut s = self.state.borrow_mut();
+                s.folder_ids = tree.iter().map(|n| n.id).collect();
+            }
+            let names: Vec<SharedString> = tree
+                .iter()
+                .map(|n| format!("{}{}", "  ".repeat(n.depth as usize), n.name).into())
+                .collect();
+            w.set_folder_names(model(names));
             let items = tree
                 .into_iter()
                 .map(|n| FolderItem {
@@ -145,10 +159,13 @@ impl Ctx {
         let Some(page) = self.report(self.service.cached_videos(&req)) else {
             return;
         };
+        let checked = self.state.borrow().checked.clone();
+        self.state.borrow_mut().page_ids = page.rows.iter().map(|r| r.id.clone()).collect();
         let items = page
             .rows
             .into_iter()
             .map(|r| VideoItem {
+                checked: checked.contains(&r.id),
                 id: r.id.into(),
                 title: r.title.into(),
                 visibility: r.visibility.as_str().into(),
@@ -166,7 +183,78 @@ impl Ctx {
         w.set_page(page.page as i32);
         w.set_page_count(page.page_count as i32);
         w.set_total_text(format!("{} videos", page.total).into());
+        self.sync_selection();
         self.load_details();
+    }
+
+    fn sync_selection(&self) {
+        let Some(w) = self.ui() else { return };
+        let s = self.state.borrow();
+        w.set_selection_count(s.checked.len() as i32);
+        w.set_page_all_checked(
+            !s.page_ids.is_empty() && s.page_ids.iter().all(|id| s.checked.contains(id)),
+        );
+    }
+
+    fn set_checked(&self, ids: &[String], on: bool) {
+        {
+            let mut s = self.state.borrow_mut();
+            for id in ids {
+                if on {
+                    s.checked.insert(id.clone());
+                } else {
+                    s.checked.remove(id);
+                }
+            }
+        }
+        if let Some(w) = self.ui() {
+            let videos = w.get_videos();
+            for i in 0..slint::Model::row_count(&videos) {
+                if let Some(mut v) = slint::Model::row_data(&videos, i)
+                    && ids.iter().any(|id| v.id == id.as_str())
+                    && v.checked != on
+                {
+                    v.checked = on;
+                    slint::Model::set_row_data(&videos, i, v);
+                }
+            }
+        }
+        self.sync_selection();
+    }
+
+    fn checked_ids(&self) -> Vec<String> {
+        self.state.borrow().checked.iter().cloned().collect()
+    }
+
+    fn folder_at(&self, index: i32) -> Option<i64> {
+        self.state.borrow().folder_ids.get(index as usize).copied()
+    }
+
+    /// Runs a bulk call; on completion unchecks the videos that succeeded.
+    fn spawn_bulk<F>(&self, verb: &'static str, fut: F)
+    where
+        F: std::future::Future<Output = CoreResult<BulkReport>> + Send + 'static,
+    {
+        let weak = self.window.clone();
+        self.status(format!("{verb}..."));
+        self.rt.spawn(async move {
+            let r = fut.await;
+            let _ = weak.upgrade_in_event_loop(move |_| {
+                with_ctx(|c| match r {
+                    Ok(rep) => {
+                        let done: Vec<String> = rep
+                            .items
+                            .iter()
+                            .filter(|i| i.error.is_none())
+                            .map(|i| i.video_id.clone())
+                            .collect();
+                        c.set_checked(&done, false);
+                        c.status(rep.summary(verb));
+                    }
+                    Err(e) => c.status(format!("{verb} failed: {e}")),
+                })
+            });
+        });
     }
 
     fn load_details(&self) {
@@ -400,6 +488,73 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, label: St
             c.spawn(async move { svc.delete_videos(&[id], true).await }, |n| {
                 format!("Deleted {n} video(s) from channel")
             });
+        })
+    });
+    window.on_toggle_check(|id, on| with_ctx(|c| c.set_checked(&[id.to_string()], on)));
+    window.on_check_page(|on| {
+        with_ctx(|c| {
+            let ids = c.state.borrow().page_ids.clone();
+            c.set_checked(&ids, on);
+        })
+    });
+    window.on_clear_selection(|| {
+        with_ctx(|c| {
+            let ids = c.checked_ids();
+            c.set_checked(&ids, false);
+        })
+    });
+    window.on_bulk_add(|idx| {
+        with_ctx(|c| {
+            let Some(folder) = c.folder_at(idx) else {
+                return;
+            };
+            let (svc, ids) = (c.service.clone(), c.checked_ids());
+            c.spawn_bulk("Add to folder", async move {
+                svc.bulk_add_to_folder(folder, &ids).await
+            });
+        })
+    });
+    window.on_bulk_move(|idx| {
+        with_ctx(|c| {
+            let Some(to) = c.folder_at(idx) else { return };
+            let from = c.state.borrow().request.filter.folder_id;
+            let (svc, ids) = (c.service.clone(), c.checked_ids());
+            c.spawn_bulk("Move to folder", async move {
+                svc.bulk_move_to_folder(&ids, from, to).await
+            });
+        })
+    });
+    window.on_bulk_remove(|| {
+        with_ctx(|c| {
+            let Some(folder) = c.state.borrow().request.filter.folder_id else {
+                c.status("Select a folder first");
+                return;
+            };
+            let (svc, ids) = (c.service.clone(), c.checked_ids());
+            c.spawn_bulk("Remove from folder", async move {
+                svc.bulk_remove_from_folder(folder, &ids).await
+            });
+        })
+    });
+    window.on_bulk_visibility(|vis| {
+        with_ctx(|c| {
+            let (svc, ids) = (c.service.clone(), c.checked_ids());
+            let vis = visibility_at(vis);
+            c.spawn_bulk("Set visibility", async move {
+                svc.bulk_set_visibility(&ids, vis).await
+            });
+        })
+    });
+    window.on_bulk_delete(|| {
+        with_ctx(|c| {
+            let (svc, ids) = (c.service.clone(), c.checked_ids());
+            {
+                let mut s = c.state.borrow_mut();
+                if s.selected.as_ref().is_some_and(|v| ids.contains(v)) {
+                    s.selected = None;
+                }
+            }
+            c.spawn_bulk("Delete", async move { svc.bulk_delete(&ids, true).await });
         })
     });
     window.on_select_video(|id| {
