@@ -67,7 +67,7 @@ fn video_mask() -> Value {
         "videoId": true,
         "title": true,
         "description": true,
-        "tags": true,
+        "tags": { "all": true },
         "privacy": true,
         "channelId": true,
         "timePublishedSeconds": true,
@@ -1011,10 +1011,9 @@ dyt:{id}")}]})
         let v = parse_raw_videos(&body).unwrap().remove(0).into_video();
         assert!(v.tags.is_empty());
         assert_eq!(v.content_id.as_deref(), Some(id.as_str()));
-        assert!(
-            get_creator_videos(&["v"])["mask"]["tags"]
-                .as_bool()
-                .unwrap()
+        assert_eq!(
+            get_creator_videos(&["v"])["mask"]["tags"],
+            json!({"all": true})
         );
     }
 
