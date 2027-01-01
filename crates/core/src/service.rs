@@ -512,6 +512,25 @@ impl AppService {
         })
     }
 
+    /// Keeps only ids still present in the local cache, preserving order.
+    pub fn retain_cached_ids<I, S>(&self, ids: I) -> CoreResult<Vec<VideoId>>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<VideoId>,
+    {
+        let known: HashSet<VideoId> = self.with_store(|s| {
+            Ok(s.list_videos(self.profile, &VideoQuery::default())?
+                .into_iter()
+                .map(|v| v.id)
+                .collect())
+        })?;
+        Ok(ids
+            .into_iter()
+            .map(Into::into)
+            .filter(|id| known.contains(id))
+            .collect())
+    }
+
     pub fn video(&self, id: &str) -> CoreResult<Video> {
         self.with_store(|s| s.get_video(self.profile, id))
     }

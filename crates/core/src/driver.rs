@@ -364,9 +364,33 @@ impl StudioDriver for MockDriver {
         Ok("UCmock".into())
     }
 
+    /// Seeded videos plus uploaded ones, minus anything deleted through the driver.
     async fn list_videos(&self, _page_token: Option<String>) -> CoreResult<VideoPage> {
+        let st = self.state.lock().unwrap();
+        let mut videos: Vec<Video> = self
+            .videos
+            .iter()
+            .filter(|v| !st.deleted.contains(&v.id))
+            .cloned()
+            .collect();
+        let mut uploaded: Vec<&VideoId> = st
+            .polls_left
+            .keys()
+            .filter(|id| !self.videos.iter().any(|v| &v.id == *id))
+            .collect();
+        uploaded.sort();
+        for id in uploaded {
+            let meta = st.metadata.get(id);
+            videos.push(Video {
+                id: id.clone(),
+                title: meta.map_or_else(|| id.clone(), |m| m.title.clone()),
+                description: meta.map(|m| m.description.clone()).unwrap_or_default(),
+                visibility: meta.map(|m| m.visibility).unwrap_or_default(),
+                ..Default::default()
+            });
+        }
         Ok(VideoPage {
-            videos: self.videos.clone(),
+            videos,
             next_token: None,
         })
     }

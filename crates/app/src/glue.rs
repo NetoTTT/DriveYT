@@ -495,9 +495,32 @@ impl Ctx {
         w.set_jobs(model(items));
     }
 
+    fn prune_selection(&self) {
+        let (checked, selected) = {
+            let s = self.state.borrow();
+            (s.checked.clone(), s.selected.clone())
+        };
+        let Ok(kept) = self
+            .service
+            .retain_cached_ids(checked.iter().cloned().chain(selected.clone()))
+        else {
+            return;
+        };
+        let kept: BTreeSet<String> = kept.into_iter().collect();
+        let mut s = self.state.borrow_mut();
+        s.checked.retain(|id| kept.contains(id));
+        if s.selected.as_ref().is_some_and(|id| !kept.contains(id)) {
+            s.selected = None;
+        }
+        s.drag_ids.retain(|id| kept.contains(id));
+    }
+
     fn handle(&self, ev: ServiceEvent) {
         match ev {
-            ServiceEvent::VideosChanged => self.load_videos(),
+            ServiceEvent::VideosChanged => {
+                self.prune_selection();
+                self.load_videos();
+            }
             ServiceEvent::FoldersChanged => {
                 self.load_folders();
                 self.load_videos();
@@ -534,7 +557,12 @@ impl Ctx {
         let Some(w) = self.ui() else { return };
         w.set_file_hover(false);
         let recursive = files.iter().any(|p| p.is_dir());
-        self.enqueue(files, w.get_upload_visibility(), w.get_upload_delete(), recursive);
+        self.enqueue(
+            files,
+            w.get_upload_visibility(),
+            w.get_upload_delete(),
+            recursive,
+        );
     }
 
     fn enqueue(&self, paths: Vec<PathBuf>, vis: i32, delete_local: bool, recursive: bool) {
