@@ -181,7 +181,8 @@ fn description_edits_keep_a_single_marker_line() {
             tags: None,
         };
         block(svc.edit_metadata(&vid, edit("Hello\nworld"))).unwrap();
-        let expected = format!("Hello\nworld\n\n{}", identity::marker_line(&cid));
+        let current = identity::Marker::new(Some(&cid), &[]);
+        let expected = format!("Hello\nworld\n\n{}", current.line());
         assert_eq!(w.driver.metadata_of(&vid).unwrap().description, expected);
         assert_eq!(svc.video(&vid).unwrap().description, "Hello\nworld");
 
@@ -195,7 +196,7 @@ fn description_edits_keep_a_single_marker_line() {
         let meta = w.driver.metadata_of(&vid).unwrap();
         assert_eq!(meta.description, expected);
         assert_eq!(meta.description.matches("dyt:").count(), 1);
-        assert_eq!(meta.tags, Some(vec![identity::marker_tag(&cid)]));
+        assert_eq!(meta.tags, Some(vec![current.tag()]));
     });
 }
 

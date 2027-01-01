@@ -18,6 +18,8 @@ pub struct PlaylistInfo {
     pub title: String,
     pub visibility: Visibility,
     pub video_count: Option<u64>,
+    /// `None` when the listing did not include descriptions.
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -126,6 +128,13 @@ pub trait StudioDriver: Send + Sync {
         playlist_id: &str,
         video_ids: &[VideoId],
     ) -> CoreResult<()>;
+    async fn set_playlist_description(
+        &self,
+        _playlist_id: &str,
+        _description: &str,
+    ) -> CoreResult<()> {
+        Err(CoreError::NotImplemented)
+    }
     /// Uploads a custom thumbnail (jpg/png, <= 2 MB) read from `path`.
     async fn set_thumbnail(&self, id: &VideoId, path: &str) -> CoreResult<()>;
 
@@ -158,6 +167,7 @@ pub enum MockOp {
     RemoveFromPlaylist,
     ListPlaylistItems,
     DeletePlaylist,
+    SetPlaylistDescription,
     Thumbnail,
     Session,
 }
@@ -294,9 +304,22 @@ impl MockDriver {
                 title: title.into(),
                 visibility: Visibility::Private,
                 video_count: Some(videos.len() as u64),
+                description: Some(String::new()),
             },
             videos.iter().map(|v| v.to_string()).collect(),
         ));
+    }
+
+    pub fn seed_playlist_with_description(&self, id: &str, title: &str, description: &str) {
+        self.seed_playlist(id, title, &[]);
+        if let Some((p, _)) = self.state.lock().unwrap().playlists.last_mut() {
+            p.description = Some(description.into());
+        }
+    }
+
+    pub fn playlists(&self) -> Vec<PlaylistInfo> {
+        let st = self.state.lock().unwrap();
+        st.playlists.iter().map(|(p, _)| p.clone()).collect()
     }
 
     pub fn playlist_videos(&self, id: &str) -> Option<Vec<VideoId>> {
@@ -371,6 +394,17 @@ fn finish(st: &mut MockState, session: &str, polls: u32) -> CoreResult<UploadPro
     })
 }
 
+fn overlay_metadata(st: &MockState, v: &mut Video) {
+    if let Some(m) = st.metadata.get(&v.id) {
+        v.title = m.title.clone();
+        v.description = m.description.clone();
+        v.visibility = m.visibility;
+        if let Some(t) = &m.tags {
+            v.tags = t.clone();
+        }
+    }
+}
+
 fn uploaded_video(st: &MockState, id: &VideoId) -> Video {
     let meta = st.metadata.get(id);
     Video {
@@ -408,6 +442,10 @@ impl StudioDriver for MockDriver {
             .iter()
             .filter(|v| !st.deleted.contains(&v.id))
             .cloned()
+            .map(|mut v| {
+                overlay_metadata(&st, &mut v);
+                v
+            })
             .collect();
         let mut uploaded: Vec<&VideoId> = st
             .polls_left
@@ -431,10 +469,12 @@ impl StudioDriver for MockDriver {
     }
 
     async fn get_video(&self, id: &VideoId) -> CoreResult<Video> {
-        if let Some(v) = self.videos.iter().find(|v| &v.id == id) {
-            return Ok(v.clone());
-        }
         let st = self.state.lock().unwrap();
+        if let Some(v) = self.videos.iter().find(|v| &v.id == id) {
+            let mut v = v.clone();
+            overlay_metadata(&st, &mut v);
+            return Ok(v);
+        }
         if st.polls_left.contains_key(id) {
             return Ok(uploaded_video(&st, id));
         }
@@ -555,6 +595,7 @@ impl StudioDriver for MockDriver {
                 title: title.into(),
                 visibility,
                 video_count: Some(video_ids.len() as u64),
+                description: Some(String::new()),
             },
             video_ids.to_vec(),
         ));
@@ -583,6 +624,21 @@ impl StudioDriver for MockDriver {
             video_ids: vids.get(start..end).unwrap_or_default().to_vec(),
             next_token: (end < vids.len()).then(|| end.to_string()),
         })
+    }
+
+    async fn set_playlist_description(
+        &self,
+        playlist_id: &str,
+        description: &str,
+    ) -> CoreResult<()> {
+        let mut st = self.enter(MockOp::SetPlaylistDescription)?;
+        let (p, _) = st
+            .playlists
+            .iter_mut()
+            .find(|(p, _)| p.id == playlist_id)
+            .ok_or_else(|| CoreError::NotFound(playlist_id.into()))?;
+        p.description = Some(description.into());
+        Ok(())
     }
 
     async fn delete_playlist(&self, playlist_id: &str) -> CoreResult<()> {

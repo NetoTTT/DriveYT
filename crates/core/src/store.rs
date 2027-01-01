@@ -161,9 +161,31 @@ CREATE TABLE fingerprints (
     PRIMARY KEY (profile_id, fingerprint, content_id)
 );
 "#,
+    r#"
+ALTER TABLE folders ADD COLUMN key TEXT;
+CREATE UNIQUE INDEX folders_key ON folders(profile_id, key);
+ALTER TABLE profiles ADD COLUMN next_folder_key INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE profiles ADD COLUMN index_dirty_at INTEGER;
+CREATE TABLE index_playlists (
+    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    part INTEGER NOT NULL,
+    playlist_id TEXT NOT NULL,
+    description TEXT,
+    PRIMARY KEY (profile_id, part)
+);
+CREATE TABLE marker_pending (
+    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    video_id TEXT NOT NULL,
+    queued_at INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, video_id)
+);
+"#,
 ];
 
+mod persist;
 mod watch;
+
+pub use persist::IndexPlaylist;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueuePause {
@@ -220,6 +242,7 @@ impl Store {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         let mut store = Self { conn };
         store.migrate()?;
+        store.assign_missing_folder_keys()?;
         Ok(store)
     }
 
@@ -400,7 +423,9 @@ impl Store {
             "INSERT INTO folders (profile_id, parent_id, name) VALUES (?1, ?2, ?3)",
             params![profile, parent, name],
         )?;
-        self.get_folder(self.conn.last_insert_rowid())
+        let id = self.conn.last_insert_rowid();
+        self.assign_folder_key(profile, id)?;
+        self.get_folder(id)
     }
 
     pub fn get_folder(&self, id: FolderId) -> CoreResult<Folder> {

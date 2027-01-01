@@ -214,7 +214,7 @@ pub fn list_creator_playlists(channel_id: &str, page_token: Option<&str>) -> Val
         "filter": { "and": { "operands": [ { "channelIdIs": { "value": channel_id } } ] } },
         "order": "PLAYLIST_ORDER_LAST_UPDATED_DESC",
         "pageSize": 50,
-        "mask": { "playlistId": true, "title": true, "privacy": true, "videoCount": true },
+        "mask": { "playlistId": true, "title": true, "privacy": true, "videoCount": true, "description": true },
     });
     if let Some(t) = page_token {
         body["pageToken"] = json!(t);
@@ -244,6 +244,14 @@ pub fn playlist_remove_videos(playlist_id: &str, video_ids: &[&str]) -> Value {
         .map(|id| json!({ "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": id }))
         .collect();
     json!({ "playlistId": playlist_id, "actions": actions })
+}
+
+/// Unverified: action name and `playlistDescription` key follow the youtubei edit_playlist pattern.
+pub fn playlist_set_description(playlist_id: &str, description: &str) -> Value {
+    json!({
+        "playlistId": playlist_id,
+        "actions": [ { "action": "ACTION_SET_PLAYLIST_DESCRIPTION", "playlistDescription": description } ],
+    })
 }
 
 pub fn list_creator_playlist_videos(playlist_id: &str, page_token: Option<&str>) -> Value {
@@ -724,6 +732,19 @@ pub fn check_metadata_update(body: &str) -> CoreResult<()> {
     Ok(())
 }
 
+fn text_value(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(String::from)
+        .or_else(|| v.get("simpleText")?.as_str().map(String::from))
+        .or_else(|| {
+            v.get("runs")?.as_array().map(|runs| {
+                runs.iter()
+                    .filter_map(|r| r.get("text")?.as_str())
+                    .collect::<String>()
+            })
+        })
+}
+
 pub fn parse_playlist_page(body: &str) -> CoreResult<PlaylistPage> {
     let v: Value = parse_json(body)?;
     let playlists = v
@@ -746,6 +767,7 @@ pub fn parse_playlist_page(body: &str) -> CoreResult<PlaylistPage> {
                             c.as_u64()
                                 .or_else(|| c.as_str().and_then(|s| s.parse().ok()))
                         }),
+                        description: p.get("description").and_then(text_value),
                     })
                 })
                 .collect()
@@ -1059,6 +1081,28 @@ dyt:{id}")}]})
         assert_eq!(page.playlists[1].visibility, Visibility::Unlisted);
         assert!(page.next_token.is_none());
         assert_eq!(parse_playlist_id(r#"{"playlistId":"PL9"}"#).unwrap(), "PL9");
+        assert_eq!(page.playlists[0].description, None);
+        let desc = playlist_set_description(
+            "PL1",
+            "dyt1 1/1
+0 A",
+        );
+        assert_eq!(
+            desc["actions"][0]["action"],
+            "ACTION_SET_PLAYLIST_DESCRIPTION"
+        );
+        assert_eq!(
+            desc["actions"][0]["playlistDescription"],
+            "dyt1 1/1
+0 A"
+        );
+        let page = parse_playlist_page(
+            r#"{"playlists":[{"playlistId":"P1","title":"DriveYT index","description":"dyt1 1/1"},
+            {"playlistId":"P2","title":"x","description":{"simpleText":"s"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(page.playlists[0].description.as_deref(), Some("dyt1 1/1"));
+        assert_eq!(page.playlists[1].description.as_deref(), Some("s"));
     }
 
     #[test]

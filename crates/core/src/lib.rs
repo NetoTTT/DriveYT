@@ -1,6 +1,7 @@
 pub mod deletion;
 pub mod driver;
 pub mod error;
+pub mod folder_index;
 pub mod folders;
 pub mod identity;
 pub mod log;
@@ -26,9 +27,9 @@ pub use rate_limit::{
 };
 pub use service::{
     AppService, BulkItemResult, BulkReport, EnqueueOptions, EnqueueReport, JobEdit, JobRow,
-    MirrorReport, PlaylistLink, QueueSnapshot, ServiceEvent, UploadLimit, VideoFilter,
-    VideoListPage, VideoListRequest, VideoRow, WatchCounts, WatchDirEntry, WatchDirView,
-    WatchFileRow, WatchFileStatus, watch_dir_view,
+    MirrorReport, PersistStatus, PlaylistLink, QueueSnapshot, ServiceEvent, UploadLimit,
+    VideoFilter, VideoListPage, VideoListRequest, VideoRow, WatchCounts, WatchDirEntry,
+    WatchDirView, WatchFileRow, WatchFileStatus, watch_dir_view,
 };
 pub use settings::{BackendMode, ConnectionStatus, Settings};
 pub use store::Store;

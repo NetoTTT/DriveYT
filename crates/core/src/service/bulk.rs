@@ -102,6 +102,9 @@ impl AppService {
         let mut report = BulkReport::default();
         for v in dedup(videos) {
             let r = self.with_store(|s| s.add_to_folder(folder, &v));
+            if r.is_ok() {
+                self.memberships_changed(std::slice::from_ref(&v));
+            }
             report.push(&v, r);
         }
         Ok(self.finish_folder_bulk(report, &[folder]).await)
@@ -116,6 +119,9 @@ impl AppService {
         let mut report = BulkReport::default();
         for v in dedup(videos) {
             let r = self.with_store(|s| s.remove_from_folder(folder, &v));
+            if r.is_ok() {
+                self.memberships_changed(std::slice::from_ref(&v));
+            }
             report.push(&v, r);
         }
         Ok(self.finish_folder_bulk(report, &[folder]).await)
@@ -148,6 +154,9 @@ impl AppService {
                 s.add_to_folder(to, &v)?;
                 Ok(moved)
             });
+            if r.is_ok() {
+                self.memberships_changed(std::slice::from_ref(&v));
+            }
             report.push(&v, r.map(|moved| touched.extend(moved)));
         }
         Ok(self.finish_folder_bulk(report, &touched).await)
@@ -247,6 +256,9 @@ impl AppService {
                 s.add_to_folder(f, id)?;
                 Ok(true)
             })?;
+            if folder_changed {
+                self.memberships_changed(std::slice::from_ref(id));
+            }
         }
         Ok((meta_changed, folder_changed))
     }

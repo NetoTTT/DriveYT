@@ -21,8 +21,10 @@ use crate::thumbnails::{ThumbnailCache, load_thumbnail};
 mod bulk;
 #[cfg(test)]
 mod identity_tests;
+mod persist;
 mod watch;
 pub use bulk::{BulkEdit, BulkItemResult, BulkReport};
+pub use persist::{INDEX_DEBOUNCE_SECS, PERSIST_RETRY_SECS, PersistStatus};
 pub use watch::{
     WatchCounts, WatchDirEntry, WatchDirView, WatchFileRow, WatchFileStatus, batch_days,
     watch_dir_view, watch_scan_interval,
@@ -42,9 +44,14 @@ pub enum ServiceEvent {
     FoldersChanged,
     QueueChanged,
     ConnectionChanged(ConnectionStatus),
-    BulkProgress { done: usize, total: usize },
+    BulkProgress {
+        done: usize,
+        total: usize,
+    },
     Error(String),
     WatchScanned(WatchId),
+    /// Background folder persistence progress or failure, for the status bar.
+    PersistStatus(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -315,6 +322,8 @@ pub struct AppService {
     connection: Mutex<ConnectionPoll>,
     probe: Arc<dyn MediaProbe>,
     watch_rt: Mutex<watch::WatchRuntime>,
+    persist: Mutex<persist::PersistRt>,
+    index_synced: AtomicBool,
 }
 
 pub const CONNECTION_CHECK_INTERVAL_SECS: i64 = 30;
@@ -384,6 +393,8 @@ impl AppService {
             connection: Mutex::default(),
             probe: Arc::new(Mp4Probe),
             watch_rt: Mutex::default(),
+            persist: Mutex::default(),
+            index_synced: AtomicBool::new(false),
         }
     }
 
@@ -554,6 +565,11 @@ impl AppService {
             Ok(())
         })?;
         self.fill_missing_markers(&bare).await;
+        if let Err(e) = self.sync_folders_from_channel().await {
+            self.emit(ServiceEvent::PersistStatus(format!(
+                "Could not read folders from the channel: {e}"
+            )));
+        }
         self.synced.store(true, Ordering::SeqCst);
         self.emit(ServiceEvent::VideosChanged);
         Ok(seen.len())
@@ -683,23 +699,6 @@ impl AppService {
         Ok(v)
     }
 
-    /// Re-appends the marker line (and tag when the cached tags miss it) for a video with an id.
-    pub(crate) fn keep_marker(&self, id: &str, meta: &mut VideoMetadata) {
-        let Ok(cached) = self.with_store(|s| s.get_video(self.profile, id)) else {
-            return;
-        };
-        let Some(cid) = cached.content_id.clone() else {
-            return;
-        };
-        meta.description = crate::identity::with_marker(&meta.description, &cid);
-        if meta.tags.is_none()
-            && !cached.tags.is_empty()
-            && crate::identity::id_from_tags(&cached.tags).is_none()
-        {
-            meta.tags = Some(crate::identity::with_marker_tag(&cached.tags, &cid));
-        }
-    }
-
     pub async fn edit_metadata(&self, id: &str, mut meta: VideoMetadata) -> CoreResult<()> {
         validate_title_description(&meta.title, &meta.description)?;
         self.keep_marker(id, &mut meta);
@@ -825,6 +824,13 @@ impl AppService {
         }
     }
 
+    fn tree_changed<T>(&self, r: CoreResult<T>) -> CoreResult<T> {
+        if r.is_ok() {
+            self.index_changed();
+        }
+        self.folders_changed(r)
+    }
+
     fn folders_changed<T>(&self, r: CoreResult<T>) -> CoreResult<T> {
         if r.is_ok() {
             self.emit(ServiceEvent::FoldersChanged);
@@ -834,7 +840,7 @@ impl AppService {
 
     pub fn create_folder(&self, parent: Option<FolderId>, name: &str) -> CoreResult<FolderId> {
         let r = self.with_store(|s| Ok(s.create_folder(self.profile, parent, name)?.id));
-        self.folders_changed(r)
+        self.tree_changed(r)
     }
 
     /// Deletes a folder subtree; with `delete_playlists`, also deletes every linked playlist in it.
@@ -875,7 +881,7 @@ impl AppService {
             self.own_folder(s, id)?;
             s.rename_folder(id, name)
         });
-        self.folders_changed(r)
+        self.tree_changed(r)
     }
 
     pub fn move_folder(&self, id: FolderId, new_parent: Option<FolderId>) -> CoreResult<()> {
@@ -883,7 +889,7 @@ impl AppService {
             self.own_folder(s, id)?;
             s.move_folder(id, new_parent)
         });
-        self.folders_changed(r)
+        self.tree_changed(r)
     }
 
     /// Removes the folder and its subfolders; videos stay on the channel.
@@ -893,11 +899,19 @@ impl AppService {
             if !all.iter().any(|f| f.id == id) {
                 return Err(CoreError::NotFound(format!("folder {id}")));
             }
-            let n = subtree_ids(&all, id).len();
+            let sub = subtree_ids(&all, id);
+            let mut videos = Vec::new();
+            for f in &sub {
+                videos.extend(s.folder_video_ids(*f)?);
+            }
+            videos.sort();
+            videos.dedup();
             s.delete_folder(id)?;
-            Ok(n)
+            Ok((sub.len(), videos))
         });
-        self.folders_changed(r)
+        let (n, videos) = self.tree_changed(r)?;
+        self.memberships_changed(&videos);
+        Ok(n)
     }
 
     pub fn set_folder_auto_delete(&self, id: FolderId, value: Option<bool>) -> CoreResult<()> {
@@ -918,6 +932,7 @@ impl AppService {
             videos.iter().try_for_each(|v| s.add_to_folder(folder, v))
         });
         self.folders_changed(r)?;
+        self.memberships_changed(videos);
         self.mirror_folders(&[folder]).await
     }
 
@@ -933,6 +948,7 @@ impl AppService {
                 .try_for_each(|v| s.remove_from_folder(folder, v))
         });
         self.folders_changed(r)?;
+        self.memberships_changed(videos);
         self.mirror_folders(&[folder]).await
     }
 
@@ -963,6 +979,7 @@ impl AppService {
             Ok(touched)
         });
         let touched = self.folders_changed(r)?;
+        self.memberships_changed(videos);
         self.mirror_folders(&touched).await
     }
 
@@ -1437,12 +1454,14 @@ impl AppService {
                     && !s.folders_of_video(self.profile, v)?.contains(&f)
                 {
                     s.add_to_folder(f, v)?;
-                    n.push(f);
+                    n.push((f, v.clone()));
                 }
             }
             Ok(n)
         })?;
         if !filed.is_empty() {
+            let (filed, videos): (Vec<FolderId>, Vec<VideoId>) = filed.into_iter().unzip();
+            self.memberships_changed(&videos);
             self.emit(ServiceEvent::FoldersChanged);
             if let Err(e) = self.mirror_folders(&filed).await {
                 self.emit(ServiceEvent::Error(e.to_string()));

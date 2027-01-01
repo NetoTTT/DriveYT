@@ -431,13 +431,26 @@ impl<P: PageEval> StudioDriver for BridgeDriver<P> {
 
     async fn list_playlists(&self, page_token: Option<String>) -> CoreResult<PlaylistPage> {
         let channel = self.channel_id().await?;
-        let body = self
-            .call(
-                payloads::LIST_CREATOR_PLAYLISTS,
-                &payloads::list_creator_playlists(&channel, page_token.as_deref()),
-            )
-            .await?;
-        payloads::parse_playlist_page(&body)
+        let mut req = payloads::list_creator_playlists(&channel, page_token.as_deref());
+        for _ in 0..3 {
+            match self.call(payloads::LIST_CREATOR_PLAYLISTS, &req).await {
+                Ok(body) => return payloads::parse_playlist_page(&body),
+                Err(CoreError::Invalid(e)) => {
+                    let Some(field) = payloads::rejected_mask_field(&e) else {
+                        return Err(CoreError::Invalid(e));
+                    };
+                    driveyt_core::log::write(
+                        "backend",
+                        &format!("playlist mask field {field} rejected, retrying without it"),
+                    );
+                    if let Some(m) = req.get_mut("mask").and_then(|m| m.as_object_mut()) {
+                        m.remove(&field);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(CoreError::Invalid("playlist list mask rejected".into()))
     }
 
     async fn create_playlist(
@@ -467,6 +480,19 @@ impl<P: PageEval> StudioDriver for BridgeDriver<P> {
             )
             .await?;
         payloads::parse_playlist_items_page(&body)
+    }
+
+    async fn set_playlist_description(
+        &self,
+        playlist_id: &str,
+        description: &str,
+    ) -> CoreResult<()> {
+        self.call(
+            payloads::EDIT_PLAYLIST,
+            &payloads::playlist_set_description(playlist_id, description),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn delete_playlist(&self, playlist_id: &str) -> CoreResult<()> {

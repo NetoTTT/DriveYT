@@ -1429,6 +1429,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "futures",
+ "miniz_oxide 0.8.9",
  "rusqlite",
  "serde",
  "thiserror 2.0.30",

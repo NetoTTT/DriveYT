@@ -107,6 +107,66 @@ impl StreamHasher {
     }
 }
 
+pub const NO_CONTENT_ID: &str = "-";
+
+/// Marker body: `<content id>` (legacy) or `<content id or ->.<folder keys, comma-separated>`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Marker {
+    pub content_id: Option<String>,
+    /// `None` for legacy markers without a folder part; `Some(empty)` means unfiled.
+    pub folders: Option<Vec<String>>,
+}
+
+impl Marker {
+    pub fn new(content_id: Option<&str>, folders: &[String]) -> Self {
+        Self {
+            content_id: content_id.map(str::to_string),
+            folders: Some(folders.to_vec()),
+        }
+    }
+
+    pub fn body(&self) -> String {
+        let cid = self.content_id.as_deref().unwrap_or(NO_CONTENT_ID);
+        match &self.folders {
+            Some(f) => format!("{cid}.{}", f.join(",")),
+            None => cid.to_string(),
+        }
+    }
+
+    pub fn parse(body: &str) -> Option<Self> {
+        let Some((cid, list)) = body.split_once('.') else {
+            return is_valid_id(body).then(|| Self {
+                content_id: Some(body.to_string()),
+                folders: None,
+            });
+        };
+        let content_id = match cid {
+            NO_CONTENT_ID => None,
+            c if is_valid_id(c) => Some(c.to_string()),
+            _ => return None,
+        };
+        let folders = if list.is_empty() {
+            Vec::new()
+        } else {
+            list.split(',')
+                .map(|k| crate::folder_index::is_valid_key(k).then(|| k.to_string()))
+                .collect::<Option<Vec<_>>>()?
+        };
+        Some(Self {
+            content_id,
+            folders: Some(folders),
+        })
+    }
+
+    pub fn tag(&self) -> String {
+        format!("{TAG_PREFIX}{}", self.body())
+    }
+
+    pub fn line(&self) -> String {
+        format!("{LINE_PREFIX}{}", self.body())
+    }
+}
+
 pub fn marker_tag(id: &str) -> String {
     format!("{TAG_PREFIX}{id}")
 }
@@ -115,24 +175,39 @@ pub fn marker_line(id: &str) -> String {
     format!("{LINE_PREFIX}{id}")
 }
 
-pub fn id_from_tags<S: AsRef<str>>(tags: &[S]) -> Option<String> {
-    tags.iter().find_map(|t| {
-        let t = t.as_ref().trim();
-        t.strip_prefix(TAG_PREFIX)
-            .filter(|id| is_valid_id(id))
-            .map(str::to_string)
-    })
+fn tag_marker(tag: &str) -> Option<Marker> {
+    tag.trim().strip_prefix(TAG_PREFIX).and_then(Marker::parse)
 }
 
-fn line_id(line: &str) -> Option<&str> {
+fn line_marker(line: &str) -> Option<Marker> {
     line.trim()
         .strip_prefix(LINE_PREFIX)
         .map(str::trim)
-        .filter(|id| is_valid_id(id))
+        .and_then(Marker::parse)
+}
+
+pub fn marker_from_tags<S: AsRef<str>>(tags: &[S]) -> Option<Marker> {
+    tags.iter().find_map(|t| tag_marker(t.as_ref()))
+}
+
+pub fn marker_from_description(desc: &str) -> Option<Marker> {
+    desc.lines().rev().find_map(line_marker)
+}
+
+/// Description line first (always rewritten with the tags), tag as fallback.
+pub fn parse_full_marker<S: AsRef<str>>(tags: &[S], desc: &str) -> Option<Marker> {
+    marker_from_description(desc).or_else(|| marker_from_tags(tags))
+}
+
+pub fn id_from_tags<S: AsRef<str>>(tags: &[S]) -> Option<String> {
+    tags.iter()
+        .find_map(|t| tag_marker(t.as_ref()).and_then(|m| m.content_id))
 }
 
 pub fn id_from_description(desc: &str) -> Option<String> {
-    desc.lines().rev().find_map(line_id).map(str::to_string)
+    desc.lines()
+        .rev()
+        .find_map(|l| line_marker(l).and_then(|m| m.content_id))
 }
 
 pub fn parse_marker<S: AsRef<str>>(tags: &[S], desc: &str) -> Option<String> {
@@ -141,31 +216,48 @@ pub fn parse_marker<S: AsRef<str>>(tags: &[S], desc: &str) -> Option<String> {
 
 /// The description without any marker line, as the user edits it.
 pub fn strip_marker(desc: &str) -> String {
-    if !desc.lines().any(|l| line_id(l).is_some()) {
+    if !desc.lines().any(|l| line_marker(l).is_some()) {
         return desc.to_string();
     }
-    let kept: Vec<&str> = desc.lines().filter(|l| line_id(l).is_none()).collect();
+    let kept: Vec<&str> = desc.lines().filter(|l| line_marker(l).is_none()).collect();
     kept.join("\n").trim_end().to_string()
 }
 
-/// User description plus exactly one trailing marker line.
-pub fn with_marker(desc: &str, id: &str) -> String {
+/// User description plus exactly one trailing marker line (none when `marker` is `None`).
+pub fn with_marker_of(desc: &str, marker: Option<&Marker>) -> String {
     let body = strip_marker(desc);
+    let Some(m) = marker else { return body };
     if body.trim().is_empty() {
-        marker_line(id)
+        m.line()
     } else {
-        format!("{}\n\n{}", body.trim_end(), marker_line(id))
+        format!("{}\n\n{}", body.trim_end(), m.line())
     }
 }
 
-pub fn with_marker_tag(tags: &[String], id: &str) -> Vec<String> {
-    let tag = marker_tag(id);
+pub fn with_marker(desc: &str, id: &str) -> String {
+    with_marker_of(
+        desc,
+        Some(&Marker {
+            content_id: Some(id.to_string()),
+            folders: None,
+        }),
+    )
+}
+
+/// Tags without any marker tag, plus the given one.
+pub fn with_marker_tag_of(tags: &[String], marker: Option<&Marker>) -> Vec<String> {
     let mut out: Vec<String> = tags
         .iter()
-        .filter(|t| id_from_tags(&[t.as_str()]).is_none())
+        .filter(|t| tag_marker(t).is_none())
         .cloned()
         .collect();
-    out.push(tag);
+    out.extend(marker.map(Marker::tag));
+    out
+}
+
+pub fn with_marker_tag(tags: &[String], id: &str) -> Vec<String> {
+    let mut out = with_marker_tag_of(tags, None);
+    out.push(marker_tag(id));
     out
 }
 
@@ -261,5 +353,53 @@ mod tests {
         assert_eq!(tags, vec!["a".to_string(), format!("dyt{id}")]);
         assert_eq!(id_from_tags(&tags).as_deref(), Some(id.as_str()));
         assert_eq!(parse_marker::<&str>(&[], "nothing"), None);
+    }
+
+    #[test]
+    fn folder_markers_parse_and_replace_legacy() {
+        let id = encode_id(&blake3::hash(b"y"));
+        let m = Marker::new(Some(&id), &["3".into(), "aZ".into()]);
+        assert_eq!(m.line(), format!("dyt:{id}.3,aZ"));
+        assert_eq!(m.tag(), format!("dyt{id}.3,aZ"));
+        assert_eq!(Marker::parse(&m.body()), Some(m.clone()));
+        let unfiled = Marker::new(Some(&id), &[]);
+        assert_eq!(unfiled.line(), format!("dyt:{id}."));
+        assert_eq!(Marker::parse(&unfiled.body()), Some(unfiled));
+        let foreign = Marker::new(None, &["7".into()]);
+        assert_eq!(foreign.line(), "dyt:-.7");
+        assert_eq!(foreign.tag(), "dyt-.7");
+        assert_eq!(Marker::parse("-.7"), Some(foreign.clone()));
+        assert_eq!(
+            Marker::parse(&id),
+            Some(Marker {
+                content_id: Some(id.clone()),
+                folders: None
+            })
+        );
+        for bad in ["-", "-.a,", "-.,a", "short.1", "-.a-b", &format!("{id}.01")] {
+            assert_eq!(Marker::parse(bad), None, "{bad}");
+        }
+
+        let legacy = with_marker("Body", &id);
+        let d = with_marker_of(&legacy, Some(&m));
+        assert_eq!(d, format!("Body\n\ndyt:{id}.3,aZ"));
+        assert_eq!(strip_marker(&d), "Body");
+        assert_eq!(parse_full_marker::<&str>(&[], &d), Some(m.clone()));
+        assert_eq!(id_from_description(&d).as_deref(), Some(id.as_str()));
+        assert_eq!(with_marker_of(&d, None), "Body");
+        let fd = with_marker_of("Body", Some(&foreign));
+        assert_eq!(id_from_description(&fd), None);
+        assert_eq!(parse_full_marker::<&str>(&[], &fd), Some(foreign.clone()));
+
+        let tags = with_marker_tag_of(&["x".into(), marker_tag(&id), "dyt-.1".into()], Some(&m));
+        assert_eq!(tags, vec!["x".to_string(), m.tag()]);
+        assert_eq!(id_from_tags(&tags).as_deref(), Some(id.as_str()));
+        assert_eq!(marker_from_tags(&tags), Some(m.clone()));
+        assert_eq!(
+            parse_marker(&["dyt-.1"], &format!("dyt:{id}")),
+            Some(id.clone())
+        );
+        assert_eq!(parse_full_marker(&[m.tag()], "none"), Some(m));
+        assert_eq!(with_marker_tag_of(&["dytfoo".into()], None), vec!["dytfoo"]);
     }
 }

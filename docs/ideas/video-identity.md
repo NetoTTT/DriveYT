@@ -14,6 +14,7 @@ Both places, so the index survives either one being edited:
 
 - **Tags:** one tag `dyt<id>`.
 - **Description:** a single last line `dyt:<id>`. No project name, max 64 characters, never more of the user's description budget.
+- Folder membership extends both to `dyt:<id>.<folder ids>` / `dyt<id>.<folder ids>` (comma-separated, `-` for videos without an id); see `folder-persistence.md`.
 - Not a `#hashtag`: YouTube hashtags stop at `:` and the first hashtags in a description are shown above the video title, which would be visible to every viewer.
 
 ## Behavior

@@ -12,3 +12,4 @@ futures.workspace = true
 blake3.workspace = true
 trash = "5"
 rusqlite = { version = "0.32", features = ["bundled"] }
+miniz_oxide = "0.8"

@@ -893,6 +893,7 @@ impl Ctx {
             }
             ServiceEvent::Error(e) => self.status(format!("Error: {e}")),
             ServiceEvent::WatchScanned(_) => self.load_watches(),
+            ServiceEvent::PersistStatus(text) => self.status(text),
         }
     }
 
@@ -1618,6 +1619,7 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
                 tokio::task::spawn_blocking(move || s.scan_due_watched_folders());
             }
             let worked = svc.run_queue_tick().await.unwrap_or(0);
+            let worked = worked + svc.run_persist_tick().await.unwrap_or(0);
             svc.poll_connection().await;
             let delay = if worked > 0 { 100 } else { 1000 };
             tokio::time::sleep(Duration::from_millis(delay)).await;
