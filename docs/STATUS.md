@@ -32,9 +32,9 @@ DriveYT is a native desktop wrapper of YouTube Studio that makes a channel feel 
 All cargo commands use `CARGO_TARGET_DIR=E:/driveyt-target`.
 
 - Mock mode (default, in-memory data, 137 sample videos):
-  `cargo run -p app -- --mock`
+  `cargo run -p driveyt-app -- --mock`
 - CDP mode: start Chrome with remote debugging (Settings page "Launch Chrome (DriveYT profile)" or the printed command), sign in to Studio, then
-  `cargo run -p app -- --cdp [http://127.0.0.1:9222]` or set `DRIVEYT_CDP`. Data lives in `%APPDATA%/DriveYT`.
+  `cargo run -p driveyt-app -- --cdp [http://127.0.0.1:9222]` or set `DRIVEYT_CDP`. Data lives in `%APPDATA%/DriveYT`.
 - Tests: `cargo test --workspace`.
 
 ## What was tested
