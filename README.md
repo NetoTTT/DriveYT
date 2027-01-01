@@ -13,6 +13,18 @@ DriveYT is a full wrapper around YouTube Studio, built with **Rust** and **Slint
 
 Early planning. The YouTube Studio study lives in [`docs/studio`](docs/studio).
 
+## Development
+
+Requires stable Rust.
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo run -p driveyt-app
+```
+
+Workspace layout: `crates/core` (domain, store, queue, `StudioDriver` trait), `crates/studio` (CDP driver), `crates/app` (Slint UI).
+
 ## License
 
 [GPL-3.0](LICENSE)

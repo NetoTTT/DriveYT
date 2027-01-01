@@ -1,0 +1,16 @@
+import { Sidebar } from "pages/sidebar.slint";
+import { VideoList } from "pages/video_list.slint";
+import { UploadQueue } from "pages/upload_queue.slint";
+
+export component MainWindow inherits Window {
+    title: "DriveYT";
+    preferred-width: 1100px;
+    preferred-height: 700px;
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+        Sidebar { width: 220px; }
+        VideoList { horizontal-stretch: 1; }
+        UploadQueue { width: 280px; }
+    }
+}

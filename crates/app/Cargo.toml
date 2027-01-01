@@ -1,0 +1,17 @@
+[package]
+name = "driveyt-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "driveyt"
+path = "src/main.rs"
+
+[dependencies]
+driveyt-core = { path = "../core" }
+driveyt-studio = { path = "../studio" }
+slint = "1"
+
+[build-dependencies]
+slint-build = "1"
