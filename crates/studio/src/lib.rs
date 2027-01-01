@@ -1,7 +1,9 @@
 pub mod payloads;
 
 use async_trait::async_trait;
-use driveyt_core::driver::{ProcessingInfo, StudioDriver, UploadProgress, UploadRequest, VideoMetadata, VideoPage};
+use driveyt_core::driver::{
+    ProcessingInfo, StudioDriver, UploadProgress, UploadRequest, VideoMetadata, VideoPage,
+};
 use driveyt_core::models::{Video, VideoId};
 use driveyt_core::{CoreError, CoreResult};
 
@@ -26,7 +28,13 @@ impl StudioDriver for CdpStudioDriver {
         Err(CoreError::NotImplemented)
     }
 
-    async fn upload_chunk(&self, _session: &str, _path: &str, _offset: u64, _total: u64) -> CoreResult<UploadProgress> {
+    async fn upload_chunk(
+        &self,
+        _session: &str,
+        _path: &str,
+        _offset: u64,
+        _total: u64,
+    ) -> CoreResult<UploadProgress> {
         Err(CoreError::NotImplemented)
     }
 

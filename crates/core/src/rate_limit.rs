@@ -35,7 +35,10 @@ pub struct BucketSpec {
 
 impl BucketSpec {
     pub const fn new(capacity: u32, period_secs: i64) -> Self {
-        Self { capacity, period_secs }
+        Self {
+            capacity,
+            period_secs,
+        }
     }
 
     fn rate(&self) -> f64 {
@@ -65,7 +68,10 @@ impl Default for RateLimits {
 
 impl RateLimits {
     pub fn unlimited() -> Self {
-        Self { buckets: HashMap::new(), daily_uploads: None }
+        Self {
+            buckets: HashMap::new(),
+            daily_uploads: None,
+        }
     }
 
     pub fn with(mut self, class: ActionClass, spec: BucketSpec) -> Self {
@@ -99,7 +105,11 @@ struct Bucket {
 
 impl Bucket {
     fn new(spec: BucketSpec, now: Timestamp) -> Self {
-        Self { spec, tokens: spec.capacity as f64, updated: now }
+        Self {
+            spec,
+            tokens: spec.capacity as f64,
+            updated: now,
+        }
     }
 
     fn refill(&mut self, now: Timestamp) {
@@ -147,8 +157,17 @@ pub fn next_day_start(now: Timestamp) -> Timestamp {
 
 impl RateLimiter {
     pub fn new(limits: RateLimits) -> Self {
-        let daily = DailyStatus { limit: limits.daily_uploads, ..Default::default() };
-        Self { limits, state: Mutex::new(State { buckets: HashMap::new(), daily }) }
+        let daily = DailyStatus {
+            limit: limits.daily_uploads,
+            ..Default::default()
+        };
+        Self {
+            limits,
+            state: Mutex::new(State {
+                buckets: HashMap::new(),
+                daily,
+            }),
+        }
     }
 
     pub fn unlimited() -> Self {
@@ -190,7 +209,12 @@ impl RateLimiter {
         self.evaluate(&mut st, class, now).map(|_| ())
     }
 
-    fn evaluate(&self, st: &mut State, class: ActionClass, now: Timestamp) -> Result<Option<ActionClass>, Denied> {
+    fn evaluate(
+        &self,
+        st: &mut State,
+        class: ActionClass,
+        now: Timestamp,
+    ) -> Result<Option<ActionClass>, Denied> {
         if class == ActionClass::UploadStart {
             Self::roll_day(&mut st.daily, now);
             if let Some(d) = Self::daily_denied(&st.daily, now) {
@@ -200,16 +224,26 @@ impl RateLimiter {
         let Some(spec) = self.limits.buckets.get(&class).copied() else {
             return Ok(None);
         };
-        let bucket = st.buckets.entry(class).or_insert_with(|| Bucket::new(spec, now));
+        let bucket = st
+            .buckets
+            .entry(class)
+            .or_insert_with(|| Bucket::new(spec, now));
         bucket.refill(now);
-        if bucket.tokens >= 1.0 { Ok(Some(class)) } else { Err(Denied::RetryAt(bucket.ready_at(now))) }
+        if bucket.tokens >= 1.0 {
+            Ok(Some(class))
+        } else {
+            Err(Denied::RetryAt(bucket.ready_at(now)))
+        }
     }
 
     /// Consumes one token of `class` (and one daily upload for `UploadStart`).
     pub fn try_acquire(&self, class: ActionClass, now: Timestamp) -> Result<(), Denied> {
         let mut st = self.lock();
         if let Some(c) = self.evaluate(&mut st, class, now)? {
-            st.buckets.get_mut(&c).expect("bucket created by evaluate").tokens -= 1.0;
+            st.buckets
+                .get_mut(&c)
+                .expect("bucket created by evaluate")
+                .tokens -= 1.0;
         }
         if class == ActionClass::UploadStart {
             st.daily.used += 1;
@@ -252,7 +286,10 @@ impl RateLimiter {
     pub fn available(&self, class: ActionClass, now: Timestamp) -> Option<f64> {
         let spec = self.limits.buckets.get(&class).copied()?;
         let mut st = self.lock();
-        let b = st.buckets.entry(class).or_insert_with(|| Bucket::new(spec, now));
+        let b = st
+            .buckets
+            .entry(class)
+            .or_insert_with(|| Bucket::new(spec, now));
         b.refill(now);
         Some(b.tokens)
     }
@@ -264,10 +301,9 @@ mod tests {
 
     fn limiter() -> RateLimiter {
         RateLimiter::new(
-            RateLimits::unlimited().with(ActionClass::Write, BucketSpec::new(2, 60)).with(
-                ActionClass::UploadStart,
-                BucketSpec::new(1, 100),
-            ),
+            RateLimits::unlimited()
+                .with(ActionClass::Write, BucketSpec::new(2, 60))
+                .with(ActionClass::UploadStart, BucketSpec::new(1, 100)),
         )
     }
 
@@ -276,8 +312,14 @@ mod tests {
         let l = limiter();
         assert!(l.try_acquire(ActionClass::Write, 0).is_ok());
         assert!(l.try_acquire(ActionClass::Write, 0).is_ok());
-        assert_eq!(l.try_acquire(ActionClass::Write, 0), Err(Denied::RetryAt(30)));
-        assert_eq!(l.try_acquire(ActionClass::Write, 29), Err(Denied::RetryAt(30)));
+        assert_eq!(
+            l.try_acquire(ActionClass::Write, 0),
+            Err(Denied::RetryAt(30))
+        );
+        assert_eq!(
+            l.try_acquire(ActionClass::Write, 29),
+            Err(Denied::RetryAt(30))
+        );
         assert!(l.try_acquire(ActionClass::Write, 30).is_ok());
         assert!(l.try_acquire(ActionClass::Write, 30).is_err());
         assert!(l.try_acquire(ActionClass::Write, 1000).is_ok());
@@ -303,7 +345,10 @@ mod tests {
             l.check(ActionClass::UploadStart, 0).unwrap();
         }
         l.try_acquire(ActionClass::UploadStart, 0).unwrap();
-        assert_eq!(l.check(ActionClass::UploadStart, 0), Err(Denied::RetryAt(100)));
+        assert_eq!(
+            l.check(ActionClass::UploadStart, 0),
+            Err(Denied::RetryAt(100))
+        );
     }
 
     #[test]
@@ -314,10 +359,16 @@ mod tests {
         let t = 10 * SECS_PER_DAY + 500;
         l.try_acquire(ActionClass::UploadStart, t).unwrap();
         l.try_acquire(ActionClass::UploadStart, t).unwrap();
-        assert_eq!(l.try_acquire(ActionClass::UploadStart, t), Err(Denied::DailyLimit(11 * SECS_PER_DAY)));
+        assert_eq!(
+            l.try_acquire(ActionClass::UploadStart, t),
+            Err(Denied::DailyLimit(11 * SECS_PER_DAY))
+        );
         assert_eq!(l.daily_status(t).used, 2);
         assert!(l.try_acquire(ActionClass::Write, t).is_ok());
-        assert!(l.try_acquire(ActionClass::UploadStart, 11 * SECS_PER_DAY).is_ok());
+        assert!(
+            l.try_acquire(ActionClass::UploadStart, 11 * SECS_PER_DAY)
+                .is_ok()
+        );
         assert_eq!(l.daily_status(11 * SECS_PER_DAY).used, 1);
     }
 
@@ -327,12 +378,18 @@ mod tests {
         let until = l.block_daily(100);
         assert_eq!(until, SECS_PER_DAY);
         assert_eq!(l.is_daily_blocked(5000), Some(SECS_PER_DAY));
-        assert_eq!(l.try_acquire(ActionClass::UploadStart, 5000), Err(Denied::DailyLimit(SECS_PER_DAY)));
+        assert_eq!(
+            l.try_acquire(ActionClass::UploadStart, 5000),
+            Err(Denied::DailyLimit(SECS_PER_DAY))
+        );
         assert!(l.try_acquire(ActionClass::Read, 5000).is_ok());
         assert_eq!(l.is_daily_blocked(SECS_PER_DAY), None);
         l.block_daily(SECS_PER_DAY + 1);
         l.clear_daily_block();
-        assert!(l.try_acquire(ActionClass::UploadStart, SECS_PER_DAY + 2).is_ok());
+        assert!(
+            l.try_acquire(ActionClass::UploadStart, SECS_PER_DAY + 2)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -341,6 +398,9 @@ mod tests {
         limits.daily_uploads = Some(3);
         let l = RateLimiter::new(limits);
         l.set_daily_used(0, 3);
-        assert!(matches!(l.try_acquire(ActionClass::UploadStart, 1), Err(Denied::DailyLimit(_))));
+        assert!(matches!(
+            l.try_acquire(ActionClass::UploadStart, 1),
+            Err(Denied::DailyLimit(_))
+        ));
     }
 }

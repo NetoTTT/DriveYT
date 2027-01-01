@@ -58,7 +58,11 @@ pub fn evaluate(info: &ProcessingInfo, rules: &VerificationRules, ctx: &LocalCon
     match info.status.as_str() {
         STATUS_PROCESSED => {}
         "VIDEO_STATUS_FAILED" | "VIDEO_STATUS_REJECTED" | "VIDEO_STATUS_DELETED" => {
-            return Verdict::Failed(info.failure_reason.clone().unwrap_or_else(|| info.status.clone()));
+            return Verdict::Failed(
+                info.failure_reason
+                    .clone()
+                    .unwrap_or_else(|| info.status.clone()),
+            );
         }
         "" => return pending("status unknown"),
         _ => return pending("processing"),
@@ -74,7 +78,10 @@ pub fn evaluate(info: &ProcessingInfo, rules: &VerificationRules, ctx: &LocalCon
     }
     if rules.wait_for_hd
         && ctx.waited_secs < rules.hd_wait_max_secs
-        && info.resolution_hd.as_deref().is_some_and(|s| !resolution_final(s))
+        && info
+            .resolution_hd
+            .as_deref()
+            .is_some_and(|s| !resolution_final(s))
     {
         return pending("HD not ready");
     }
@@ -88,13 +95,19 @@ pub fn evaluate(info: &ProcessingInfo, rules: &VerificationRules, ctx: &LocalCon
     if let Some(local) = ctx.local_duration_secs
         && (local - remote).abs() > rules.duration_tolerance_secs
     {
-        return Verdict::Failed(format!("duration mismatch: local {local:.1}s, remote {remote:.1}s"));
+        return Verdict::Failed(format!(
+            "duration mismatch: local {local:.1}s, remote {remote:.1}s"
+        ));
     }
     Verdict::Verified
 }
 
 pub fn classify(info: &ProcessingInfo) -> Verdict {
-    evaluate(info, &VerificationRules::default(), &LocalContext::default())
+    evaluate(
+        info,
+        &VerificationRules::default(),
+        &LocalContext::default(),
+    )
 }
 
 #[cfg(test)]
@@ -116,8 +129,15 @@ mod tests {
 
     #[test]
     fn failure_statuses_fail() {
-        for s in ["VIDEO_STATUS_FAILED", "VIDEO_STATUS_REJECTED", "VIDEO_STATUS_DELETED"] {
-            let i = ProcessingInfo { status: s.into(), ..done() };
+        for s in [
+            "VIDEO_STATUS_FAILED",
+            "VIDEO_STATUS_REJECTED",
+            "VIDEO_STATUS_DELETED",
+        ] {
+            let i = ProcessingInfo {
+                status: s.into(),
+                ..done()
+            };
             assert!(matches!(eval(&i), Verdict::Failed(_)));
         }
         let i = ProcessingInfo {
@@ -131,66 +151,127 @@ mod tests {
     #[test]
     fn uploaded_or_unknown_is_pending() {
         for s in ["VIDEO_STATUS_UPLOADED", ""] {
-            let i = ProcessingInfo { status: s.into(), ..done() };
+            let i = ProcessingInfo {
+                status: s.into(),
+                ..done()
+            };
             assert!(matches!(eval(&i), Verdict::Pending(_)));
         }
     }
 
     #[test]
     fn progress_object_blocks() {
-        let i = ProcessingInfo { processing_in_progress: true, ..done() };
+        let i = ProcessingInfo {
+            processing_in_progress: true,
+            ..done()
+        };
         assert!(matches!(eval(&i), Verdict::Pending(_)));
     }
 
     #[test]
     fn drafts_depend_on_rule() {
-        let i = ProcessingInfo { draft_status: Some(DRAFT_DRAFT.into()), ..done() };
+        let i = ProcessingInfo {
+            draft_status: Some(DRAFT_DRAFT.into()),
+            ..done()
+        };
         assert!(matches!(eval(&i), Verdict::Pending(_)));
-        let rules = VerificationRules { allow_drafts: true, ..Default::default() };
-        assert_eq!(evaluate(&i, &rules, &LocalContext::default()), Verdict::Verified);
+        let rules = VerificationRules {
+            allow_drafts: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate(&i, &rules, &LocalContext::default()),
+            Verdict::Verified
+        );
     }
 
     #[test]
     fn sd_must_be_done() {
-        for sd in [None, Some("RESOLUTION_STATUS_IN_PROGRESS"), Some(RESOLUTION_UNKNOWN)] {
-            let i = ProcessingInfo { resolution_sd: sd.map(Into::into), ..done() };
+        for sd in [
+            None,
+            Some("RESOLUTION_STATUS_IN_PROGRESS"),
+            Some(RESOLUTION_UNKNOWN),
+        ] {
+            let i = ProcessingInfo {
+                resolution_sd: sd.map(Into::into),
+                ..done()
+            };
             assert!(matches!(eval(&i), Verdict::Pending(_)));
         }
     }
 
     #[test]
     fn hd_waits_until_timeout() {
-        let i = ProcessingInfo { resolution_hd: Some("RESOLUTION_STATUS_IN_PROGRESS".into()), ..done() };
+        let i = ProcessingInfo {
+            resolution_hd: Some("RESOLUTION_STATUS_IN_PROGRESS".into()),
+            ..done()
+        };
         let rules = VerificationRules::default();
-        assert!(matches!(evaluate(&i, &rules, &LocalContext::default()), Verdict::Pending(_)));
-        let late = LocalContext { waited_secs: rules.hd_wait_max_secs, ..Default::default() };
+        assert!(matches!(
+            evaluate(&i, &rules, &LocalContext::default()),
+            Verdict::Pending(_)
+        ));
+        let late = LocalContext {
+            waited_secs: rules.hd_wait_max_secs,
+            ..Default::default()
+        };
         assert_eq!(evaluate(&i, &rules, &late), Verdict::Verified);
-        let no_wait = VerificationRules { wait_for_hd: false, ..Default::default() };
-        assert_eq!(evaluate(&i, &no_wait, &LocalContext::default()), Verdict::Verified);
+        let no_wait = VerificationRules {
+            wait_for_hd: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate(&i, &no_wait, &LocalContext::default()),
+            Verdict::Verified
+        );
         for hd in [None, Some(RESOLUTION_UNKNOWN), Some(RESOLUTION_DONE)] {
-            let i = ProcessingInfo { resolution_hd: hd.map(Into::into), ..done() };
+            let i = ProcessingInfo {
+                resolution_hd: hd.map(Into::into),
+                ..done()
+            };
             assert_eq!(eval(&i), Verdict::Verified);
         }
     }
 
     #[test]
     fn checks_required_unless_disabled() {
-        let i = ProcessingInfo { checks_status: None, ..done() };
+        let i = ProcessingInfo {
+            checks_status: None,
+            ..done()
+        };
         assert!(matches!(eval(&i), Verdict::Pending(_)));
-        let rules = VerificationRules { require_checks: false, ..Default::default() };
-        assert_eq!(evaluate(&i, &rules, &LocalContext::default()), Verdict::Verified);
+        let rules = VerificationRules {
+            require_checks: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate(&i, &rules, &LocalContext::default()),
+            Verdict::Verified
+        );
     }
 
     #[test]
     fn duration_rules() {
         for l in [None, Some(0.0)] {
-            let i = ProcessingInfo { length_secs: l, ..done() };
+            let i = ProcessingInfo {
+                length_secs: l,
+                ..done()
+            };
             assert!(matches!(eval(&i), Verdict::Pending(_)));
         }
         let rules = VerificationRules::default();
-        let close = LocalContext { local_duration_secs: Some(12.8), ..Default::default() };
+        let close = LocalContext {
+            local_duration_secs: Some(12.8),
+            ..Default::default()
+        };
         assert_eq!(evaluate(&done(), &rules, &close), Verdict::Verified);
-        let far = LocalContext { local_duration_secs: Some(20.0), ..Default::default() };
-        assert!(matches!(evaluate(&done(), &rules, &far), Verdict::Failed(_)));
+        let far = LocalContext {
+            local_duration_secs: Some(20.0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate(&done(), &rules, &far),
+            Verdict::Failed(_)
+        ));
     }
 }

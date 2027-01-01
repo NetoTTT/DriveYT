@@ -12,8 +12,13 @@ pub mod verification;
 pub use deletion::{DeleteDecision, DeletionPolicy};
 pub use driver::{MockDriver, StudioDriver};
 pub use error::{CoreError, CoreResult};
+pub use folders::FolderNode;
 pub use queue::{QueueConfig, UploadQueue};
 pub use rate_limit::{ActionClass, BucketSpec, Denied, RateLimiter, RateLimits};
-pub use service::AppService;
+pub use service::{
+    AppService, EnqueueOptions, EnqueueReport, JobRow, QueueSnapshot, ServiceEvent, VideoFilter,
+    VideoListPage, VideoListRequest, VideoRow,
+};
 pub use store::Store;
+pub use store::{VideoQuery, VideoSort};
 pub use verification::{Verdict, VerificationRules};

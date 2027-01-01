@@ -69,7 +69,13 @@ pub trait StudioDriver: Send + Sync {
     /// Server-side view of a session. `NotFound` means the session expired.
     async fn query_upload(&self, session: &str) -> CoreResult<UploadProgress>;
     /// Sends the next chunk starting at `offset`; returns the new server offset.
-    async fn upload_chunk(&self, session: &str, path: &str, offset: u64, total: u64) -> CoreResult<UploadProgress>;
+    async fn upload_chunk(
+        &self,
+        session: &str,
+        path: &str,
+        offset: u64,
+        total: u64,
+    ) -> CoreResult<UploadProgress>;
     async fn set_metadata(&self, id: &VideoId, meta: &VideoMetadata) -> CoreResult<()>;
     async fn processing_status(&self, id: &VideoId) -> CoreResult<ProcessingInfo>;
 }
@@ -132,7 +138,12 @@ pub struct MockDriver {
 
 impl Default for MockDriver {
     fn default() -> Self {
-        Self { videos: Vec::new(), chunk_size: 4, polls_until_processed: 0, state: Mutex::default() }
+        Self {
+            videos: Vec::new(),
+            chunk_size: 4,
+            polls_until_processed: 0,
+            state: Mutex::default(),
+        }
     }
 }
 
@@ -152,11 +163,19 @@ impl MockDriver {
     }
 
     pub fn set_final_status(&self, video: &str, status: &str) {
-        self.state.lock().unwrap().final_status.insert(video.into(), status.into());
+        self.state
+            .lock()
+            .unwrap()
+            .final_status
+            .insert(video.into(), status.into());
     }
 
     pub fn seed_processed(&self, video: &str) {
-        self.state.lock().unwrap().polls_left.insert(video.into(), 0);
+        self.state
+            .lock()
+            .unwrap()
+            .polls_left
+            .insert(video.into(), 0);
     }
 
     pub fn remove_video(&self, video: &str) {
@@ -168,7 +187,13 @@ impl MockDriver {
     }
 
     pub fn calls(&self, op: MockOp) -> usize {
-        self.state.lock().unwrap().calls.iter().filter(|c| **c == op).count()
+        self.state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|c| **c == op)
+            .count()
     }
 
     pub fn session_count(&self) -> usize {
@@ -199,7 +224,11 @@ impl MockDriver {
 }
 
 fn finish(st: &mut MockState, session: &str, polls: u32) -> CoreResult<UploadProgress> {
-    let s = st.sessions.get(session).cloned().ok_or_else(|| CoreError::NotFound(session.into()))?;
+    let s = st
+        .sessions
+        .get(session)
+        .cloned()
+        .ok_or_else(|| CoreError::NotFound(session.into()))?;
     let mut video_id = s.video_id.clone();
     if s.offset >= s.total && video_id.is_none() {
         st.next_id += 1;
@@ -208,24 +237,41 @@ fn finish(st: &mut MockState, session: &str, polls: u32) -> CoreResult<UploadPro
         st.sessions.get_mut(session).unwrap().video_id = Some(id.clone());
         video_id = Some(id);
     }
-    Ok(UploadProgress { offset: s.offset, video_id })
+    Ok(UploadProgress {
+        offset: s.offset,
+        video_id,
+    })
 }
 
 #[async_trait]
 impl StudioDriver for MockDriver {
     async fn list_videos(&self, _page_token: Option<String>) -> CoreResult<VideoPage> {
-        Ok(VideoPage { videos: self.videos.clone(), next_token: None })
+        Ok(VideoPage {
+            videos: self.videos.clone(),
+            next_token: None,
+        })
     }
 
     async fn get_video(&self, id: &VideoId) -> CoreResult<Video> {
-        self.videos.iter().find(|v| &v.id == id).cloned().ok_or_else(|| CoreError::NotFound(id.clone()))
+        self.videos
+            .iter()
+            .find(|v| &v.id == id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(id.clone()))
     }
 
     async fn start_upload(&self, req: &UploadRequest) -> CoreResult<String> {
         let mut st = self.enter(MockOp::Start)?;
         st.next_id += 1;
         let session = format!("session{}", st.next_id);
-        st.sessions.insert(session.clone(), MockSession { total: req.file_size, offset: 0, video_id: None });
+        st.sessions.insert(
+            session.clone(),
+            MockSession {
+                total: req.file_size,
+                offset: 0,
+                video_id: None,
+            },
+        );
         Ok(session)
     }
 
@@ -234,11 +280,23 @@ impl StudioDriver for MockDriver {
         finish(&mut st, session, self.polls_until_processed)
     }
 
-    async fn upload_chunk(&self, session: &str, _path: &str, offset: u64, _total: u64) -> CoreResult<UploadProgress> {
+    async fn upload_chunk(
+        &self,
+        session: &str,
+        _path: &str,
+        offset: u64,
+        _total: u64,
+    ) -> CoreResult<UploadProgress> {
         let mut st = self.enter(MockOp::Chunk)?;
-        let s = st.sessions.get_mut(session).ok_or_else(|| CoreError::NotFound(session.into()))?;
+        let s = st
+            .sessions
+            .get_mut(session)
+            .ok_or_else(|| CoreError::NotFound(session.into()))?;
         if offset != s.offset {
-            return Err(CoreError::Invalid(format!("offset mismatch {offset} != {}", s.offset)));
+            return Err(CoreError::Invalid(format!(
+                "offset mismatch {offset} != {}",
+                s.offset
+            )));
         }
         s.offset = (s.offset + self.chunk_size).min(s.total);
         finish(&mut st, session, self.polls_until_processed)
@@ -252,7 +310,10 @@ impl StudioDriver for MockDriver {
 
     async fn processing_status(&self, id: &VideoId) -> CoreResult<ProcessingInfo> {
         let mut st = self.enter(MockOp::Status)?;
-        let left = st.polls_left.get_mut(id).ok_or_else(|| CoreError::NotFound(id.clone()))?;
+        let left = st
+            .polls_left
+            .get_mut(id)
+            .ok_or_else(|| CoreError::NotFound(id.clone()))?;
         if *left > 0 {
             *left -= 1;
             return Ok(ProcessingInfo {
@@ -261,8 +322,15 @@ impl StudioDriver for MockDriver {
                 ..Default::default()
             });
         }
-        let status = st.final_status.get(id).cloned().unwrap_or_else(|| "VIDEO_STATUS_PROCESSED".into());
-        Ok(ProcessingInfo { status, ..ProcessingInfo::processed(60.0) })
+        let status = st
+            .final_status
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| "VIDEO_STATUS_PROCESSED".into());
+        Ok(ProcessingInfo {
+            status,
+            ..ProcessingInfo::processed(60.0)
+        })
     }
 }
 

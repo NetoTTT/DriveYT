@@ -13,7 +13,11 @@ pub struct DeletionPolicy {
 
 impl Default for DeletionPolicy {
     fn default() -> Self {
-        Self { grace_period_secs: 24 * 3600, use_recycle_bin: true, require_size_match: true }
+        Self {
+            grace_period_secs: 24 * 3600,
+            use_recycle_bin: true,
+            require_size_match: true,
+        }
     }
 }
 
@@ -29,7 +33,8 @@ pub enum DeleteDecision {
 
 impl DeletionPolicy {
     pub fn due_at(&self, job: &UploadJob) -> Option<Timestamp> {
-        job.verified_at.map(|v| v.saturating_add(self.grace_period_secs.max(0)))
+        job.verified_at
+            .map(|v| v.saturating_add(self.grace_period_secs.max(0)))
     }
 
     /// `fresh` is the verdict of a channel read taken right now, `local_size` the current file size.
@@ -64,7 +69,10 @@ impl DeletionPolicy {
             return DeleteDecision::Keep("local file missing".into());
         };
         if self.require_size_match && job.file_size != Some(size) {
-            return DeleteDecision::Keep(format!("local file changed: {size} bytes, uploaded {:?}", job.file_size));
+            return DeleteDecision::Keep(format!(
+                "local file changed: {size} bytes, uploaded {:?}",
+                job.file_size
+            ));
         }
         DeleteDecision::Delete
     }
@@ -102,7 +110,10 @@ mod tests {
     }
 
     fn policy() -> DeletionPolicy {
-        DeletionPolicy { grace_period_secs: 60, ..Default::default() }
+        DeletionPolicy {
+            grace_period_secs: 60,
+            ..Default::default()
+        }
     }
 
     const OK: Option<&Verdict> = Some(&Verdict::Verified);
@@ -110,37 +121,70 @@ mod tests {
     #[test]
     fn deletes_only_after_grace() {
         let j = job(Some(1000));
-        assert_eq!(policy().decide(&j, OK, Some(100), 1059), DeleteDecision::WaitUntil(1060));
-        assert_eq!(policy().decide(&j, OK, Some(100), 1060), DeleteDecision::Delete);
+        assert_eq!(
+            policy().decide(&j, OK, Some(100), 1059),
+            DeleteDecision::WaitUntil(1060)
+        );
+        assert_eq!(
+            policy().decide(&j, OK, Some(100), 1060),
+            DeleteDecision::Delete
+        );
     }
 
     #[test]
     fn opt_in_and_verification_required() {
         let mut j = job(Some(0));
         j.delete_local_after = false;
-        assert!(matches!(policy().decide(&j, OK, Some(100), 999), DeleteDecision::Keep(_)));
-        assert!(matches!(policy().decide(&job(None), OK, Some(100), 999), DeleteDecision::Keep(_)));
+        assert!(matches!(
+            policy().decide(&j, OK, Some(100), 999),
+            DeleteDecision::Keep(_)
+        ));
+        assert!(matches!(
+            policy().decide(&job(None), OK, Some(100), 999),
+            DeleteDecision::Keep(_)
+        ));
         let mut j = job(Some(0));
         j.local_deleted = true;
-        assert!(matches!(policy().decide(&j, OK, Some(100), 999), DeleteDecision::Keep(_)));
+        assert!(matches!(
+            policy().decide(&j, OK, Some(100), 999),
+            DeleteDecision::Keep(_)
+        ));
     }
 
     #[test]
     fn fresh_read_must_still_verify() {
         let j = job(Some(0));
-        assert!(matches!(policy().decide(&j, None, Some(100), 999), DeleteDecision::Keep(_)));
+        assert!(matches!(
+            policy().decide(&j, None, Some(100), 999),
+            DeleteDecision::Keep(_)
+        ));
         let failed = Verdict::Failed("x".into());
-        assert!(matches!(policy().decide(&j, Some(&failed), Some(100), 999), DeleteDecision::Keep(_)));
+        assert!(matches!(
+            policy().decide(&j, Some(&failed), Some(100), 999),
+            DeleteDecision::Keep(_)
+        ));
         let pending = Verdict::Pending("x".into());
-        assert!(matches!(policy().decide(&j, Some(&pending), Some(100), 999), DeleteDecision::Recheck(_)));
+        assert!(matches!(
+            policy().decide(&j, Some(&pending), Some(100), 999),
+            DeleteDecision::Recheck(_)
+        ));
     }
 
     #[test]
     fn local_file_must_be_unchanged() {
         let j = job(Some(0));
-        assert!(matches!(policy().decide(&j, OK, None, 999), DeleteDecision::Keep(_)));
-        assert!(matches!(policy().decide(&j, OK, Some(99), 999), DeleteDecision::Keep(_)));
-        let lax = DeletionPolicy { require_size_match: false, ..policy() };
+        assert!(matches!(
+            policy().decide(&j, OK, None, 999),
+            DeleteDecision::Keep(_)
+        ));
+        assert!(matches!(
+            policy().decide(&j, OK, Some(99), 999),
+            DeleteDecision::Keep(_)
+        ));
+        let lax = DeletionPolicy {
+            require_size_match: false,
+            ..policy()
+        };
         assert_eq!(lax.decide(&j, OK, Some(99), 999), DeleteDecision::Delete);
     }
 

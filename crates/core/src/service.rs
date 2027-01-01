@@ -1,17 +1,990 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
-use crate::driver::StudioDriver;
+use crate::driver::{StudioDriver, VideoMetadata};
+use crate::error::{CoreError, CoreResult};
+use crate::folders::{FolderNode, flatten_tree, subtree_ids};
+use crate::models::{
+    FolderId, JobId, NewUploadJob, ProfileId, Timestamp, UploadJob, UploadState, Video, VideoId,
+    Visibility,
+};
+use crate::queue::{Clock, LocalFs, QueueConfig, RealFs, SystemClock, UploadQueue};
+use crate::rate_limit::{ActionClass, RateLimiter};
+use crate::store::{Store, VideoQuery, VideoSort};
+
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "avi", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "3gp", "ts", "mts",
+    "m2ts", "ogv",
+];
+
+pub const DEFAULT_PAGE_SIZE: u32 = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceEvent {
+    VideosChanged,
+    FoldersChanged,
+    QueueChanged,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VideoFilter {
+    pub search: Option<String>,
+    pub visibility: Option<Visibility>,
+    pub folder_id: Option<FolderId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoListRequest {
+    pub filter: VideoFilter,
+    pub sort: VideoSort,
+    pub page: u32,
+    pub page_size: u32,
+}
+
+impl Default for VideoListRequest {
+    fn default() -> Self {
+        Self {
+            filter: VideoFilter::default(),
+            sort: VideoSort::default(),
+            page: 0,
+            page_size: DEFAULT_PAGE_SIZE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoRow {
+    pub id: VideoId,
+    pub title: String,
+    pub description: String,
+    pub visibility: Visibility,
+    pub duration_text: String,
+    pub thumbnail_url: Option<String>,
+    pub status: Option<String>,
+    pub view_count: Option<u64>,
+    pub published_at: Option<Timestamp>,
+    pub folder_ids: Vec<FolderId>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoListPage {
+    pub rows: Vec<VideoRow>,
+    pub total: u64,
+    pub page: u32,
+    pub page_size: u32,
+    pub page_count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnqueueOptions {
+    pub folder_id: Option<FolderId>,
+    pub visibility: Visibility,
+    pub description: String,
+    pub delete_local_after: bool,
+    pub recursive: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnqueueReport {
+    pub added: Vec<JobId>,
+    pub skipped: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobRow {
+    pub id: JobId,
+    pub path: String,
+    pub title: String,
+    pub state: UploadState,
+    pub progress: f32,
+    pub video_id: Option<VideoId>,
+    pub error: Option<String>,
+    pub attempts: u32,
+    pub delete_local_after: bool,
+    pub local_deleted: bool,
+    pub can_retry: bool,
+    pub can_cancel: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QueueSnapshot {
+    pub jobs: Vec<JobRow>,
+    pub active: usize,
+    pub finished: usize,
+    pub failed: usize,
+    pub blocked: usize,
+}
+
+pub fn format_duration(secs: Option<u64>) -> String {
+    match secs {
+        None => String::new(),
+        Some(s) if s >= 3600 => format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60),
+        Some(s) => format!("{}:{:02}", s / 60, s % 60),
+    }
+}
+
+fn is_video_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+fn title_from_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Untitled")
+        .chars()
+        .take(100)
+        .collect()
+}
+
+fn collect_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> CoreResult<()> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| CoreError::Io(format!("{}: {e}", dir.display())))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            if recursive {
+                collect_files(&p, recursive, out)?;
+            }
+        } else if is_video_file(&p) {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+fn job_row(j: &UploadJob) -> JobRow {
+    JobRow {
+        id: j.id,
+        path: j.path.clone(),
+        title: j.title.clone(),
+        state: j.state,
+        progress: j.progress(),
+        video_id: j.video_id.clone(),
+        error: j.error.clone(),
+        attempts: j.attempts,
+        delete_local_after: j.delete_local_after,
+        local_deleted: j.local_deleted,
+        can_retry: matches!(
+            j.state,
+            UploadState::Failed | UploadState::BlockedAuth | UploadState::BlockedLimit
+        ),
+        can_cancel: !j.is_finished() && j.video_id.is_none(),
+    }
+}
 
 pub struct AppService {
+    profile: ProfileId,
+    store: Arc<Mutex<Store>>,
     driver: Arc<dyn StudioDriver>,
+    fs: Arc<dyn LocalFs>,
+    clock: Arc<dyn Clock>,
+    queue: UploadQueue,
+    limiter: Arc<RateLimiter>,
+    subscribers: Mutex<Vec<Sender<ServiceEvent>>>,
+    synced: AtomicBool,
 }
 
 impl AppService {
-    pub fn new(driver: Arc<dyn StudioDriver>) -> Self {
-        Self { driver }
+    /// Uses the first profile in the store, creating a default one if none exists.
+    pub fn new(driver: Arc<dyn StudioDriver>, store: Store) -> CoreResult<Self> {
+        let profile = match store.list_profiles()?.into_iter().next() {
+            Some(p) => p.id,
+            None => store.create_profile("default", None)?.id,
+        };
+        Ok(Self::with_parts(
+            profile,
+            Arc::new(Mutex::new(store)),
+            driver,
+            Arc::new(RealFs),
+            Arc::new(SystemClock),
+            QueueConfig::default(),
+        ))
+    }
+
+    pub fn with_parts(
+        profile: ProfileId,
+        store: Arc<Mutex<Store>>,
+        driver: Arc<dyn StudioDriver>,
+        fs: Arc<dyn LocalFs>,
+        clock: Arc<dyn Clock>,
+        config: QueueConfig,
+    ) -> Self {
+        let limiter = Arc::new(RateLimiter::new(config.rate_limits.clone()));
+        let queue = UploadQueue::new(
+            profile,
+            store.clone(),
+            driver.clone(),
+            fs.clone(),
+            clock.clone(),
+            config,
+        )
+        .with_limiter(limiter.clone());
+        Self {
+            profile,
+            store,
+            driver,
+            fs,
+            clock,
+            queue,
+            limiter,
+            subscribers: Mutex::default(),
+            synced: AtomicBool::new(false),
+        }
+    }
+
+    pub fn profile(&self) -> ProfileId {
+        self.profile
     }
 
     pub fn driver(&self) -> &Arc<dyn StudioDriver> {
         &self.driver
+    }
+
+    pub fn queue(&self) -> &UploadQueue {
+        &self.queue
+    }
+
+    fn with_store<T>(&self, f: impl FnOnce(&Store) -> CoreResult<T>) -> CoreResult<T> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| CoreError::Driver("store lock poisoned".into()))?;
+        f(&guard)
+    }
+
+    // Events
+
+    pub fn subscribe(&self) -> Receiver<ServiceEvent> {
+        let (tx, rx) = channel();
+        self.subscribers.lock().unwrap().push(tx);
+        rx
+    }
+
+    fn emit(&self, ev: ServiceEvent) {
+        self.subscribers
+            .lock()
+            .unwrap()
+            .retain(|s| s.send(ev.clone()).is_ok());
+    }
+
+    fn acquire(&self, class: ActionClass) -> CoreResult<()> {
+        self.limiter
+            .try_acquire(class, self.clock.now())
+            .map_err(|d| {
+                CoreError::Transient(format!(
+                    "rate limited ({}) until {}",
+                    class.as_str(),
+                    d.at()
+                ))
+            })
+    }
+
+    // Videos
+
+    /// Pulls every page from Studio into the local cache and drops videos no longer on the channel.
+    pub async fn refresh_videos(&self) -> CoreResult<usize> {
+        let mut token = None;
+        let mut seen = HashSet::new();
+        loop {
+            self.acquire(ActionClass::Read)?;
+            let page = self.driver.list_videos(token.take()).await?;
+            seen.extend(page.videos.iter().map(|v| v.id.clone()));
+            self.with_store(|s| s.upsert_videos(self.profile, &page.videos))?;
+            match page.next_token {
+                Some(t) if !t.is_empty() => token = Some(t),
+                _ => break,
+            }
+        }
+        self.with_store(|s| {
+            for v in s.list_videos(self.profile, &VideoQuery::default())? {
+                if !seen.contains(&v.id) {
+                    s.delete_video(self.profile, &v.id)?;
+                }
+            }
+            Ok(())
+        })?;
+        self.synced.store(true, Ordering::SeqCst);
+        self.emit(ServiceEvent::VideosChanged);
+        Ok(seen.len())
+    }
+
+    /// Serves from the cache, syncing from Studio on first use.
+    pub async fn list_videos(&self, req: &VideoListRequest) -> CoreResult<VideoListPage> {
+        if !self.synced.load(Ordering::SeqCst) {
+            self.refresh_videos().await?;
+        }
+        self.cached_videos(req)
+    }
+
+    pub fn cached_videos(&self, req: &VideoListRequest) -> CoreResult<VideoListPage> {
+        let page_size = if req.page_size == 0 {
+            DEFAULT_PAGE_SIZE
+        } else {
+            req.page_size
+        };
+        let mut q = VideoQuery {
+            search: req.filter.search.clone().filter(|s| !s.trim().is_empty()),
+            visibility: req.filter.visibility,
+            folder_id: req.filter.folder_id,
+            sort: req.sort,
+            limit: page_size,
+            offset: 0,
+        };
+        self.with_store(|s| {
+            let total = s.count_videos(self.profile, &q)?;
+            let page_count = total.div_ceil(page_size as u64).max(1) as u32;
+            let page = req.page.min(page_count - 1);
+            q.offset = page * page_size;
+            let rows = s
+                .list_videos(self.profile, &q)?
+                .into_iter()
+                .map(|v| {
+                    let folder_ids = s.folders_of_video(self.profile, &v.id)?;
+                    Ok(VideoRow {
+                        duration_text: format_duration(v.duration_secs),
+                        id: v.id,
+                        title: v.title,
+                        description: v.description,
+                        visibility: v.visibility,
+                        thumbnail_url: v.thumbnail_url,
+                        status: v.status,
+                        view_count: v.view_count,
+                        published_at: v.published_at,
+                        folder_ids,
+                    })
+                })
+                .collect::<CoreResult<Vec<_>>>()?;
+            Ok(VideoListPage {
+                rows,
+                total,
+                page,
+                page_size,
+                page_count,
+            })
+        })
+    }
+
+    pub fn video(&self, id: &str) -> CoreResult<Video> {
+        self.with_store(|s| s.get_video(self.profile, id))
+    }
+
+    pub async fn edit_metadata(&self, id: &str, meta: VideoMetadata) -> CoreResult<()> {
+        if meta.title.trim().is_empty() {
+            return Err(CoreError::Invalid("title is required".into()));
+        }
+        if meta.title.chars().count() > 100 {
+            return Err(CoreError::Invalid("title exceeds 100 characters".into()));
+        }
+        if meta.description.chars().count() > 5000 {
+            return Err(CoreError::Invalid(
+                "description exceeds 5000 characters".into(),
+            ));
+        }
+        self.acquire(ActionClass::Write)?;
+        let id = id.to_string();
+        self.driver.set_metadata(&id, &meta).await?;
+        self.with_store(|s| {
+            let mut v = s.get_video(self.profile, &id).unwrap_or_else(|_| Video {
+                id: id.clone(),
+                ..Default::default()
+            });
+            v.title = meta.title.clone();
+            v.description = meta.description.clone();
+            v.visibility = meta.visibility;
+            s.upsert_videos(self.profile, &[v])
+        })?;
+        self.emit(ServiceEvent::VideosChanged);
+        Ok(())
+    }
+
+    // Folders
+
+    pub fn folder_tree(&self) -> CoreResult<Vec<FolderNode>> {
+        self.with_store(|s| Ok(flatten_tree(&s.list_folders(self.profile)?)))
+    }
+
+    fn own_folder(&self, s: &Store, id: FolderId) -> CoreResult<()> {
+        if s.list_folders(self.profile)?.iter().any(|f| f.id == id) {
+            Ok(())
+        } else {
+            Err(CoreError::NotFound(format!("folder {id}")))
+        }
+    }
+
+    fn folders_changed<T>(&self, r: CoreResult<T>) -> CoreResult<T> {
+        if r.is_ok() {
+            self.emit(ServiceEvent::FoldersChanged);
+        }
+        r
+    }
+
+    pub fn create_folder(&self, parent: Option<FolderId>, name: &str) -> CoreResult<FolderId> {
+        let r = self.with_store(|s| Ok(s.create_folder(self.profile, parent, name)?.id));
+        self.folders_changed(r)
+    }
+
+    pub fn rename_folder(&self, id: FolderId, name: &str) -> CoreResult<()> {
+        let r = self.with_store(|s| {
+            self.own_folder(s, id)?;
+            s.rename_folder(id, name)
+        });
+        self.folders_changed(r)
+    }
+
+    pub fn move_folder(&self, id: FolderId, new_parent: Option<FolderId>) -> CoreResult<()> {
+        let r = self.with_store(|s| {
+            self.own_folder(s, id)?;
+            s.move_folder(id, new_parent)
+        });
+        self.folders_changed(r)
+    }
+
+    /// Removes the folder and its subfolders; videos stay on the channel.
+    pub fn delete_folder(&self, id: FolderId) -> CoreResult<usize> {
+        let r = self.with_store(|s| {
+            let all = s.list_folders(self.profile)?;
+            if !all.iter().any(|f| f.id == id) {
+                return Err(CoreError::NotFound(format!("folder {id}")));
+            }
+            let n = subtree_ids(&all, id).len();
+            s.delete_folder(id)?;
+            Ok(n)
+        });
+        self.folders_changed(r)
+    }
+
+    pub fn set_folder_auto_delete(&self, id: FolderId, value: Option<bool>) -> CoreResult<()> {
+        let r = self.with_store(|s| {
+            self.own_folder(s, id)?;
+            s.set_folder_auto_delete(id, value)
+        });
+        self.folders_changed(r)
+    }
+
+    pub fn add_videos_to_folder(&self, folder: FolderId, videos: &[VideoId]) -> CoreResult<()> {
+        let r = self.with_store(|s| {
+            self.own_folder(s, folder)?;
+            videos.iter().try_for_each(|v| s.add_to_folder(folder, v))
+        });
+        self.folders_changed(r)
+    }
+
+    pub fn remove_videos_from_folder(
+        &self,
+        folder: FolderId,
+        videos: &[VideoId],
+    ) -> CoreResult<()> {
+        let r = self.with_store(|s| {
+            self.own_folder(s, folder)?;
+            videos
+                .iter()
+                .try_for_each(|v| s.remove_from_folder(folder, v))
+        });
+        self.folders_changed(r)
+    }
+
+    /// Moves videos into `to`, removing them from `from` (or from every folder when `from` is `None`).
+    pub fn move_videos(
+        &self,
+        videos: &[VideoId],
+        from: Option<FolderId>,
+        to: FolderId,
+    ) -> CoreResult<()> {
+        let r = self.with_store(|s| {
+            self.own_folder(s, to)?;
+            if let Some(f) = from {
+                self.own_folder(s, f)?;
+            }
+            for v in videos {
+                let sources = match from {
+                    Some(f) => vec![f],
+                    None => s.folders_of_video(self.profile, v)?,
+                };
+                for f in sources.into_iter().filter(|f| *f != to) {
+                    s.remove_from_folder(f, v)?;
+                }
+                s.add_to_folder(to, v)?;
+            }
+            Ok(())
+        });
+        self.folders_changed(r)
+    }
+
+    // Upload queue
+
+    /// Accepts files and directories; directories contribute their video files.
+    pub fn enqueue(&self, paths: &[PathBuf], opts: &EnqueueOptions) -> CoreResult<EnqueueReport> {
+        if let Some(f) = opts.folder_id {
+            self.with_store(|s| self.own_folder(s, f))?;
+        }
+        let mut report = EnqueueReport::default();
+        let mut files = Vec::new();
+        for p in paths {
+            if p.is_dir() {
+                collect_files(p, opts.recursive, &mut files)?;
+            } else {
+                files.push(p.clone());
+            }
+        }
+        let mut active: HashSet<String> = self.with_store(|s| {
+            Ok(s.list_jobs(self.profile, None)?
+                .into_iter()
+                .filter(|j| !j.is_finished())
+                .map(|j| j.path)
+                .collect())
+        })?;
+        for file in files {
+            let path = file.to_string_lossy().into_owned();
+            if !is_video_file(&file) {
+                report.skipped.push((path, "not a video file".into()));
+                continue;
+            }
+            if active.contains(&path) {
+                report.skipped.push((path, "already queued".into()));
+                continue;
+            }
+            if let Err(e) = self.fs.file_size(&path) {
+                report.skipped.push((path, e.to_string()));
+                continue;
+            }
+            let job = self.with_store(|s| {
+                s.create_job(&NewUploadJob {
+                    profile_id: self.profile,
+                    path: path.clone(),
+                    title: title_from_path(&file),
+                    description: opts.description.clone(),
+                    visibility: opts.visibility,
+                    folder_id: opts.folder_id,
+                    delete_local_after: opts.delete_local_after,
+                })
+            })?;
+            active.insert(path);
+            report.added.push(job.id);
+        }
+        if !report.added.is_empty() {
+            self.emit(ServiceEvent::QueueChanged);
+        }
+        Ok(report)
+    }
+
+    pub fn queue_snapshot(&self) -> CoreResult<QueueSnapshot> {
+        let jobs = self.with_store(|s| s.list_jobs(self.profile, None))?;
+        let mut snap = QueueSnapshot::default();
+        for j in &jobs {
+            match j.state {
+                UploadState::Failed => snap.failed += 1,
+                s if s.is_blocked() => snap.blocked += 1,
+                _ if j.is_finished() => snap.finished += 1,
+                _ => snap.active += 1,
+            }
+        }
+        snap.jobs = jobs.iter().map(job_row).collect();
+        Ok(snap)
+    }
+
+    /// Runs one queue step, files created videos into their folders and notifies subscribers.
+    pub async fn run_queue_tick(&self) -> CoreResult<usize> {
+        let before = self.queue_snapshot()?;
+        let result = self.queue.tick().await;
+        let filed = self.with_store(|s| {
+            let mut n = 0;
+            for j in s.list_jobs(self.profile, None)? {
+                if let (Some(f), Some(v)) = (j.folder_id, j.video_id.as_ref())
+                    && !s.folders_of_video(self.profile, v)?.contains(&f)
+                {
+                    s.add_to_folder(f, v)?;
+                    n += 1;
+                }
+            }
+            Ok(n)
+        })?;
+        if filed > 0 {
+            self.emit(ServiceEvent::FoldersChanged);
+        }
+        if self.queue_snapshot()? != before {
+            self.emit(ServiceEvent::QueueChanged);
+        }
+        if let Err(e) = &result {
+            self.emit(ServiceEvent::Error(e.to_string()));
+        }
+        result
+    }
+
+    pub fn next_queue_wakeup(&self) -> CoreResult<Option<Timestamp>> {
+        self.queue.next_wakeup()
+    }
+
+    pub fn retry_job(&self, id: JobId) -> CoreResult<()> {
+        self.queue.retry(id)?;
+        self.emit(ServiceEvent::QueueChanged);
+        Ok(())
+    }
+
+    pub fn cancel_job(&self, id: JobId) -> CoreResult<()> {
+        self.queue.cancel(id)?;
+        self.emit(ServiceEvent::QueueChanged);
+        Ok(())
+    }
+
+    pub fn unblock(&self, state: UploadState) -> CoreResult<usize> {
+        let n = self.queue.unblock(state)?;
+        if n > 0 {
+            self.emit(ServiceEvent::QueueChanged);
+        }
+        Ok(n)
+    }
+
+    /// Removes finished jobs from the list.
+    pub fn clear_finished(&self) -> CoreResult<usize> {
+        let n = self.with_store(|s| {
+            let done: Vec<_> = s
+                .list_jobs(self.profile, None)?
+                .into_iter()
+                .filter(|j| j.is_finished())
+                .collect();
+            done.iter().try_for_each(|j| s.delete_job(j.id))?;
+            Ok(done.len())
+        })?;
+        if n > 0 {
+            self.emit(ServiceEvent::QueueChanged);
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::{MockDriver, MockOp};
+    use std::sync::atomic::AtomicI64;
+
+    struct TestClock(AtomicI64);
+    impl Clock for TestClock {
+        fn now(&self) -> Timestamp {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn video(id: &str, title: &str, vis: Visibility, published: i64, views: u64) -> Video {
+        Video {
+            id: id.into(),
+            title: title.into(),
+            visibility: vis,
+            published_at: Some(published),
+            view_count: Some(views),
+            duration_secs: Some(75),
+            ..Default::default()
+        }
+    }
+
+    struct Env {
+        svc: AppService,
+        driver: Arc<MockDriver>,
+        clock: Arc<TestClock>,
+        dir: PathBuf,
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn env_with(videos: Vec<Video>, tag: &str) -> Env {
+        let mut d = MockDriver::default().with_chunk_size(1 << 20);
+        d.videos = videos;
+        let driver = Arc::new(d);
+        let clock = Arc::new(TestClock(AtomicI64::new(1_000_000)));
+        let store = Store::open_in_memory().unwrap();
+        let profile = store.create_profile("p", None).unwrap().id;
+        let svc = AppService::with_parts(
+            profile,
+            Arc::new(Mutex::new(store)),
+            driver.clone(),
+            Arc::new(RealFs),
+            clock.clone(),
+            QueueConfig::default(),
+        );
+        let dir = std::env::temp_dir().join(format!("driveyt-svc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Env {
+            svc,
+            driver,
+            clock,
+            dir,
+        }
+    }
+
+    fn sample() -> Vec<Video> {
+        vec![
+            video("a", "Alpha trip", Visibility::Public, 30, 5),
+            video("b", "beta vlog", Visibility::Private, 10, 50),
+            video("c", "Gamma trip", Visibility::Unlisted, 20, 1),
+        ]
+    }
+
+    fn block<F: std::future::Future>(f: F) -> F::Output {
+        futures::executor::block_on(f)
+    }
+
+    #[test]
+    fn list_videos_syncs_then_filters_sorts_and_paginates() {
+        let env = env_with(sample(), "list");
+        let rx = env.svc.subscribe();
+        let all = block(env.svc.list_videos(&VideoListRequest::default())).unwrap();
+        assert_eq!(all.total, 3);
+        assert_eq!(
+            all.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["a", "c", "b"]
+        );
+        assert_eq!(all.rows[0].duration_text, "1:15");
+        assert_eq!(rx.try_recv().unwrap(), ServiceEvent::VideosChanged);
+
+        let req = VideoListRequest {
+            filter: VideoFilter {
+                search: Some("trip".into()),
+                ..Default::default()
+            },
+            sort: VideoSort::TitleDesc,
+            page: 0,
+            page_size: 1,
+        };
+        let p0 = env.svc.cached_videos(&req).unwrap();
+        assert_eq!(
+            (p0.total, p0.page_count, p0.rows[0].id.as_str()),
+            (2, 2, "c")
+        );
+        let p9 = env
+            .svc
+            .cached_videos(&VideoListRequest {
+                page: 9,
+                ..req.clone()
+            })
+            .unwrap();
+        assert_eq!((p9.page, p9.rows[0].id.as_str()), (1, "a"));
+
+        let private = VideoListRequest {
+            filter: VideoFilter {
+                visibility: Some(Visibility::Private),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(env.svc.cached_videos(&private).unwrap().rows[0].id, "b");
+        let views = VideoListRequest {
+            sort: VideoSort::ViewsDesc,
+            ..Default::default()
+        };
+        assert_eq!(env.svc.cached_videos(&views).unwrap().rows[0].id, "b");
+    }
+
+    #[test]
+    fn refresh_drops_videos_removed_from_channel() {
+        let env = env_with(sample(), "refresh");
+        block(env.svc.refresh_videos()).unwrap();
+        let store = env.svc.store.clone();
+        store
+            .lock()
+            .unwrap()
+            .upsert_videos(
+                env.svc.profile,
+                &[video("gone", "x", Visibility::Public, 1, 1)],
+            )
+            .unwrap();
+        assert_eq!(block(env.svc.refresh_videos()).unwrap(), 3);
+        assert!(env.svc.video("gone").is_err());
+    }
+
+    #[test]
+    fn folder_operations_and_video_moves() {
+        let env = env_with(sample(), "folders");
+        block(env.svc.refresh_videos()).unwrap();
+        let rx = env.svc.subscribe();
+        let trips = env.svc.create_folder(None, "Trips").unwrap();
+        let y = env.svc.create_folder(Some(trips), "2026").unwrap();
+        let other = env.svc.create_folder(None, "Archive").unwrap();
+        assert!(env.svc.create_folder(None, "Trips").is_err());
+        assert_eq!(rx.try_recv().unwrap(), ServiceEvent::FoldersChanged);
+
+        env.svc.rename_folder(y, "2027").unwrap();
+        assert!(env.svc.move_folder(trips, Some(y)).is_err());
+        env.svc.move_folder(y, Some(other)).unwrap();
+        let tree = env.svc.folder_tree().unwrap();
+        let paths: Vec<_> = tree.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(paths, ["Archive", "Archive/2027", "Trips"]);
+
+        env.svc
+            .add_videos_to_folder(trips, &["a".into(), "c".into()])
+            .unwrap();
+        env.svc.add_videos_to_folder(y, &["a".into()]).unwrap();
+        let in_trips = VideoListRequest {
+            filter: VideoFilter {
+                folder_id: Some(trips),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(env.svc.cached_videos(&in_trips).unwrap().total, 2);
+
+        env.svc.move_videos(&["a".into()], None, other).unwrap();
+        let row = env
+            .svc
+            .cached_videos(&VideoListRequest::default())
+            .unwrap()
+            .rows
+            .remove(0);
+        assert_eq!((row.id.as_str(), row.folder_ids), ("a", vec![other]));
+
+        env.svc
+            .move_videos(&["c".into()], Some(trips), other)
+            .unwrap();
+        assert_eq!(env.svc.cached_videos(&in_trips).unwrap().total, 0);
+        env.svc
+            .remove_videos_from_folder(other, &["c".into()])
+            .unwrap();
+
+        assert_eq!(env.svc.delete_folder(other).unwrap(), 2);
+        assert_eq!(env.svc.folder_tree().unwrap().len(), 1);
+        assert_eq!(
+            env.svc
+                .cached_videos(&VideoListRequest::default())
+                .unwrap()
+                .total,
+            3
+        );
+        assert!(env.svc.rename_folder(other, "x").is_err());
+    }
+
+    #[test]
+    fn enqueue_files_and_folders_then_upload_into_folder() {
+        let env = env_with(vec![], "enqueue");
+        let sub = env.dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        for (p, bytes) in [("a.mp4", 10), ("notes.txt", 3), ("sub/b.MKV", 20)] {
+            std::fs::write(env.dir.join(p), vec![0u8; bytes]).unwrap();
+        }
+        let folder = env.svc.create_folder(None, "Inbox").unwrap();
+        let rx = env.svc.subscribe();
+        let opts = EnqueueOptions {
+            folder_id: Some(folder),
+            recursive: false,
+            ..Default::default()
+        };
+        let r = env
+            .svc
+            .enqueue(std::slice::from_ref(&env.dir), &opts)
+            .unwrap();
+        assert_eq!(r.added.len(), 1);
+        assert_eq!(rx.try_recv().unwrap(), ServiceEvent::QueueChanged);
+
+        let opts = EnqueueOptions {
+            recursive: true,
+            ..opts
+        };
+        let r = env
+            .svc
+            .enqueue(
+                &[
+                    env.dir.clone(),
+                    env.dir.join("missing.mp4"),
+                    env.dir.join("notes.txt"),
+                ],
+                &opts,
+            )
+            .unwrap();
+        assert_eq!(r.added.len(), 1);
+        let reasons: Vec<_> = r.skipped.iter().map(|(_, why)| why.as_str()).collect();
+        assert!(reasons.contains(&"already queued"));
+        assert!(reasons.contains(&"not a video file"));
+        assert_eq!(r.skipped.len(), 3);
+
+        let snap = env.svc.queue_snapshot().unwrap();
+        assert_eq!(snap.active, 2);
+        assert_eq!(snap.jobs[0].title, "a");
+        assert!(snap.jobs[0].can_cancel);
+
+        for _ in 0..50 {
+            block(env.svc.run_queue_tick()).unwrap();
+            env.clock.0.fetch_add(600, Ordering::SeqCst);
+        }
+        let snap = env.svc.queue_snapshot().unwrap();
+        assert_eq!(snap.finished, 2, "{snap:?}");
+        assert!(
+            snap.jobs
+                .iter()
+                .all(|j| j.state == UploadState::Verified && j.progress == 1.0)
+        );
+        let vid = snap.jobs[0].video_id.clone().unwrap();
+        assert!(
+            env.svc
+                .with_store(|s| s.folder_video_ids(folder))
+                .unwrap()
+                .contains(&vid)
+        );
+        assert!(rx.try_iter().any(|e| e == ServiceEvent::FoldersChanged));
+        assert!(env.dir.join("a.mp4").exists());
+
+        assert_eq!(env.svc.clear_finished().unwrap(), 2);
+        assert!(env.svc.queue_snapshot().unwrap().jobs.is_empty());
+    }
+
+    #[test]
+    fn cancel_and_retry_pass_through() {
+        let env = env_with(vec![], "cancel");
+        std::fs::write(env.dir.join("x.mp4"), [0u8; 4]).unwrap();
+        let r = env
+            .svc
+            .enqueue(&[env.dir.join("x.mp4")], &EnqueueOptions::default())
+            .unwrap();
+        let id = r.added[0];
+        assert!(env.svc.retry_job(id).is_err());
+        env.svc.cancel_job(id).unwrap();
+        let snap = env.svc.queue_snapshot().unwrap();
+        assert_eq!(
+            (snap.jobs[0].state, snap.finished),
+            (UploadState::Cancelled, 1)
+        );
+        assert!(!snap.jobs[0].can_cancel);
+    }
+
+    #[test]
+    fn edit_metadata_validates_calls_driver_and_updates_cache() {
+        let env = env_with(sample(), "edit");
+        block(env.svc.refresh_videos()).unwrap();
+        let bad = VideoMetadata {
+            title: " ".into(),
+            ..Default::default()
+        };
+        assert!(block(env.svc.edit_metadata("a", bad)).is_err());
+        assert_eq!(env.driver.calls(MockOp::Metadata), 0);
+
+        let meta = VideoMetadata {
+            title: "New".into(),
+            description: "d".into(),
+            visibility: Visibility::Unlisted,
+        };
+        block(env.svc.edit_metadata("a", meta.clone())).unwrap();
+        assert_eq!(env.driver.metadata_of("a"), Some(meta));
+        let v = env.svc.video("a").unwrap();
+        assert_eq!(
+            (v.title.as_str(), v.visibility, v.view_count),
+            ("New", Visibility::Unlisted, Some(5))
+        );
+    }
+
+    #[test]
+    fn format_duration_cases() {
+        assert_eq!(format_duration(None), "");
+        assert_eq!(format_duration(Some(5)), "0:05");
+        assert_eq!(format_duration(Some(3725)), "1:02:05");
     }
 }

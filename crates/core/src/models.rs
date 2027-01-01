@@ -123,7 +123,8 @@ pub struct UploadJob {
 
 impl UploadJob {
     pub fn is_finished(&self) -> bool {
-        self.state.is_terminal() || (self.state == UploadState::Verified && !self.delete_local_after)
+        self.state.is_terminal()
+            || (self.state == UploadState::Verified && !self.delete_local_after)
     }
 
     pub fn progress(&self) -> f32 {
@@ -160,15 +161,28 @@ mod tests {
 
     #[test]
     fn enums_round_trip() {
-        for v in [Visibility::Private, Visibility::Unlisted, Visibility::Public] {
+        for v in [
+            Visibility::Private,
+            Visibility::Unlisted,
+            Visibility::Public,
+        ] {
             assert_eq!(Visibility::parse(v.as_str()), Some(v));
         }
-        for s in [UploadState::Queued, UploadState::LocalDeleted, UploadState::Cancelled] {
+        for s in [
+            UploadState::Queued,
+            UploadState::LocalDeleted,
+            UploadState::Cancelled,
+        ] {
             assert_eq!(UploadState::parse(s.as_str()), Some(s));
         }
         assert!(UploadState::Failed.is_terminal());
         assert!(!UploadState::Processing.is_terminal());
-        for s in ["metadata_set", "local_deleted", "blocked_auth", "blocked_limit"] {
+        for s in [
+            "metadata_set",
+            "local_deleted",
+            "blocked_auth",
+            "blocked_limit",
+        ] {
             assert_eq!(UploadState::parse(s).unwrap().as_str(), s);
         }
     }
