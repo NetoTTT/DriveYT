@@ -85,7 +85,7 @@ export component Card inherits Rectangle {
             @children
         }
     }
-    FolderTab { x: 10px; y: 0; text: root.title; tone: root.tab-color; open-bottom: true; height: root.tab-h; }
+    tab := FolderTab { x: 10px; y: 0; width: min(self.preferred-width, root.width - Theme.shadow - 20px); text: root.title; tone: root.tab-color; open-bottom: true; height: root.tab-h; }
 }
 
 export component Chip inherits Rectangle {
@@ -328,4 +328,25 @@ export component Notice inherits Rectangle {
         spacing: Theme.gap-sm;
         @children
     }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> tip;
+    in property <bool> small;
+    in property <bool> danger;
+    callback clicked();
+    width: root.small ? 20px : 24px;
+    height: self.width;
+    background: root.danger ? Theme.red : ta.has-hover ? Theme.paper-2 : Theme.card;
+    border-width: root.small ? 1px : Theme.border;
+    border-color: Theme.ink;
+    property <color> fg: root.danger ? Theme.on-accent : Theme.ink;
+    property <length> g: root.small ? 8px : 10px;
+    ta := TouchArea { clicked => { root.clicked(); } }
+    if root.glyph == "+": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M5 0 L5 10 M0 5 L10 5"; stroke: fg; stroke-width: 2px; }
+    if root.glyph == "x": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M0 0 L10 10 M10 0 L0 10"; stroke: fg; stroke-width: 2px; }
+    if root.glyph == "e": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M1 9 L2 6 L7 1 L9 3 L4 8 Z"; stroke: fg; stroke-width: 1.3px; }
+    if root.glyph == "d": Path { width: g; height: g; viewbox-width: 10; viewbox-height: 10; commands: "M1 2 L9 2 M3 2 L3 1 L7 1 L7 2 M2 2 L3 9 L7 9 L8 2"; stroke: fg; stroke-width: 1.3px; }
+    if root.glyph == "?": Text { text: "?"; color: fg; font-weight: 800; font-size: Theme.font-sm; }
 }

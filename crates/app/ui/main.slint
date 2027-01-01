@@ -1,3 +1,4 @@
+import { WindowButton } from "components/window_button.slint";
 import { Sidebar } from "pages/sidebar.slint";
 import { VideoList } from "pages/video_list.slint";
 import { UploadQueue } from "pages/upload_queue.slint";
@@ -11,6 +12,11 @@ export { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, 
 
 export component MainWindow inherits Window {
     title: "DriveYT";
+    no-frame: true;
+    in property <bool> is-maximized;
+    callback win-drag();
+    callback win-btn(string);
+    callback win-resize(string);
     preferred-width: 1280px;
     preferred-height: 760px;
     background: Theme.paper;
@@ -101,9 +107,15 @@ export component MainWindow inherits Window {
         Rectangle {
             height: Theme.header-h;
             background: Theme.paper-2;
+            TouchArea {
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.win-drag(); }
+                }
+                double-clicked => { root.win-btn("max"); }
+            }
             HorizontalLayout {
                 padding-left: 14px;
-                padding-right: 14px;
+                padding-right: 0;
                 spacing: Theme.gap-lg;
                 VerticalLayout {
                     alignment: center;
@@ -139,6 +151,10 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                Rectangle { width: Theme.gap; }
+                WindowButton { kind: "min"; clicked => { root.win-btn("min"); } }
+                WindowButton { kind: root.is-maximized ? "restore" : "max"; clicked => { root.win-btn("max"); } }
+                WindowButton { kind: "close"; clicked => { root.win-btn("close"); } }
             }
             Rectangle { y: parent.height - Theme.border; height: Theme.border; background: Theme.ink; }
         }
@@ -203,5 +219,14 @@ export component MainWindow inherits Window {
                 close => { root.show-settings = false; }
             }
         }
+    }
+
+    if !root.is-maximized: Rectangle {
+        property <length> e: 5px;
+        TouchArea { x: 0; y: 0; width: e; height: parent.height; mouse-cursor: ew-resize; pointer-event(ev) => { if ev.kind == PointerEventKind.down { root.win-resize("w"); } } }
+        TouchArea { x: parent.width - e; y: 0; width: e; height: parent.height; mouse-cursor: ew-resize; pointer-event(ev) => { if ev.kind == PointerEventKind.down { root.win-resize("e"); } } }
+        TouchArea { x: 0; y: parent.height - e; width: parent.width; height: e; mouse-cursor: ns-resize; pointer-event(ev) => { if ev.kind == PointerEventKind.down { root.win-resize("s"); } } }
+        TouchArea { x: 0; y: 0; width: parent.width; height: 3px; mouse-cursor: ns-resize; pointer-event(ev) => { if ev.kind == PointerEventKind.down { root.win-resize("n"); } } }
+        TouchArea { x: parent.width - 12px; y: parent.height - 12px; width: 12px; height: 12px; mouse-cursor: nwse-resize; pointer-event(ev) => { if ev.kind == PointerEventKind.down { root.win-resize("se"); } } }
     }
 }

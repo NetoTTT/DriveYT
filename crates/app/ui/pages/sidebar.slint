@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Button, Card, Check, Chip, MonoLabel, Select, TextField } from "../components/kit.slint";
+import { Card, IconButton, MonoLabel, TextField } from "../components/kit.slint";
 import { CrumbItem, FolderItem } from "../types.slint";
 
 component FolderRow inherits Rectangle {
@@ -9,6 +9,7 @@ component FolderRow inherits Rectangle {
     in property <bool> selected;
     in property <bool> drop-hover;
     in property <bool> linked;
+    in property <int> count: -1;
     in property <color> glyph: Theme.manila;
     height: Theme.row-h;
     background: root.drop-hover ? Theme.drop-target : root.selected ? Theme.selected : transparent;
@@ -36,7 +37,7 @@ component FolderRow inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
         }
-        if root.linked: VerticalLayout { alignment: center; Chip { text: "PL"; tone: Theme.blue; text-color: Theme.on-accent; } }
+        if root.count >= 0: MonoLabel { text: root.count; }
     }
 }
 
@@ -62,24 +63,26 @@ export component Sidebar inherits Card {
     in property <int> unfiled-count;
     in property <data-transfer> drag-data;
 
+    property <int> mode: 0; // 0 idle, 1 new folder, 2 rename
+    property <bool> confirm-delete;
+
     HorizontalLayout {
-        spacing: 2px;
-        height: 18px;
-        MonoLabel {
-            text: "ROOT";
-            color: Theme.blue;
-            TouchArea { clicked => { root.select-folder(-1); } }
-        }
-        for c in root.breadcrumb: HorizontalLayout {
-            spacing: 2px;
-            MonoLabel { text: "/"; }
-            MonoLabel {
-                text: c.name;
-                color: Theme.blue;
-                TouchArea { clicked => { root.select-folder(c.id); } }
+        height: 24px;
+        spacing: Theme.gap-xs;
+        MonoLabel { text: root.folders.length + " folders"; horizontal-stretch: 1; }
+        IconButton { glyph: "+"; tip: "New folder"; clicked => { root.mode = root.mode == 1 ? 0 : 1; } }
+    }
+    if root.mode != 0: HorizontalLayout {
+        spacing: Theme.gap-xs;
+        name-edit := TextField {
+            placeholder-text: root.mode == 1 ? "New folder name" : "Rename folder";
+            horizontal-stretch: 1;
+            accepted => {
+                if root.mode == 1 { root.create-folder(self.text); } else { root.rename-folder(root.selected-folder, self.text); }
+                root.mode = 0;
             }
         }
-        Rectangle { horizontal-stretch: 1; }
+        IconButton { glyph: "x"; tip: "Cancel"; clicked => { root.mode = 0; } }
     }
 
     Rectangle {
@@ -97,15 +100,15 @@ export component Sidebar inherits Card {
     }
     Rectangle {
         height: Theme.row-h;
-        FolderRow { width: parent.width; text: "Unfiled  " + root.unfiled-count; glyph: Theme.paper-2; selected: root.selected-folder == -2; }
+        FolderRow { width: parent.width; text: "Unfiled"; count: root.unfiled-count; glyph: Theme.paper-2; selected: root.selected-folder == -2; }
         TouchArea { clicked => { root.select-folder(-2); } }
     }
-    Rectangle { height: 2px; background: Theme.rule; }
+    Rectangle { height: 1px; background: Theme.rule; }
     ListView {
         vertical-stretch: 1;
         for f in root.folders: Rectangle {
             height: Theme.row-h;
-            FolderRow { width: parent.width; text: f.label; depth: f.depth; linked: f.linked; selected: root.selected-folder == f.id; drop-hover: drop.has-drag; }
+            FolderRow { width: parent.width; text: f.label; depth: f.depth; selected: root.selected-folder == f.id; drop-hover: drop.has-drag; }
             drop := DropArea {
                 enabled: root.drag-enabled;
                 can-drop(e) => { return e.proposed-action; }
@@ -119,36 +122,23 @@ export component Sidebar inherits Card {
                 allow-move: true;
                 enabled: root.drag-enabled;
                 changed dragging => { if self.dragging { root.drag-folder(f.id); } }
-                TouchArea { clicked => { root.select-folder(f.id); } }
+                TouchArea { clicked => { root.confirm-delete = false; root.select-folder(f.id); } }
             }
-        }
-    }
-    Rectangle { height: 2px; background: Theme.rule; }
-    name-edit := TextField { placeholder-text: "Folder name"; }
-    HorizontalLayout {
-        spacing: Theme.gap-xs;
-        Button { text: "New"; primary: true; clicked => { root.create-folder(name-edit.text); name-edit.text = ""; } }
-        Button { text: "Rename"; enabled: root.selected-folder >= 0; clicked => { root.rename-folder(root.selected-folder, name-edit.text); name-edit.text = ""; } }
-        Button { text: "Delete"; enabled: root.selected-folder >= 0; clicked => { root.delete-folder(root.selected-folder, also-playlist.checked); also-playlist.checked = false; } }
-    }
-    also-playlist := Check { text: "Also delete playlist"; checked: false; enabled: root.selected-folder >= 0; }
-    HorizontalLayout {
-        Button { text: "Add selected here"; horizontal-stretch: 1; enabled: root.selected-folder >= 0; clicked => { root.add-selected-to-folder(root.selected-folder); } }
-    }
-    MonoLabel { text: "PLAYLIST"; }
-    HorizontalLayout {
-        spacing: Theme.gap-xs;
-        Button { text: root.selected-linked ? "Unlink" : "Link"; enabled: root.selected-folder >= 0; clicked => { root.toggle-playlist(root.selected-folder); } }
-        Button { text: "Resync"; clicked => { root.resync-playlists(); } }
-        Button { text: "Load"; clicked => { root.load-playlists(); } }
-    }
-    HorizontalLayout {
-        spacing: Theme.gap-xs;
-        playlist-picker := Select { model: root.playlist-names; horizontal-stretch: 1; }
-        Button {
-            text: "Link";
-            enabled: root.selected-folder >= 0 && root.playlist-names.length > 0;
-            clicked => { root.link-existing-playlist(root.selected-folder, playlist-picker.current-index); }
+            if root.selected-folder == f.id: HorizontalLayout {
+                alignment: end;
+                padding-right: 4px;
+                spacing: 2px;
+                IconButton { glyph: "e"; tip: "Rename"; small: true; clicked => { root.mode = 2; } }
+                IconButton {
+                    glyph: root.confirm-delete ? "?" : "d";
+                    tip: root.confirm-delete ? "Click again to delete" : "Delete folder";
+                    small: true;
+                    danger: root.confirm-delete;
+                    clicked => {
+                        if root.confirm-delete { root.delete-folder(f.id, false); root.confirm-delete = false; } else { root.confirm-delete = true; }
+                    }
+                }
+            }
         }
     }
 }

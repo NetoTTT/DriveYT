@@ -9,6 +9,8 @@ use driveyt_studio::{CdpStudioDriver, HttpThumbnailFetcher};
 
 slint::include_modules!();
 
+mod chrome;
+
 /// CLI flags and DRIVEYT_CDP override the mode saved in settings for this run only.
 fn backend_override() -> Option<(BackendMode, Option<String>)> {
     let mut args = std::env::args().skip(1);
@@ -97,6 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         default_profile_dir: dir.join("chrome-profile"),
     };
     glue::wire(&window, service, runtime.handle().clone(), info);
+    chrome::wire(&window);
     window.run()?;
     Ok(())
 }
