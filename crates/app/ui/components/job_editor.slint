@@ -1,0 +1,28 @@
+import { Button, ComboBox, LineEdit, TextEdit } from "std-widgets.slint";
+import { JobItem } from "../types.slint";
+
+export component JobEditor inherits Rectangle {
+    in property <JobItem> job;
+    in property <[string]> folder-names;
+    callback save(string, string, int, int);
+    callback close();
+    border-width: 1px;
+    border-color: #bbb;
+
+    VerticalLayout {
+        padding: 4px;
+        spacing: 4px;
+        title := LineEdit { text: root.job.title; placeholder-text: "Title"; }
+        desc := TextEdit { text: root.job.description; height: 64px; }
+        HorizontalLayout {
+            spacing: 4px;
+            vis := ComboBox { model: ["Private", "Unlisted", "Public"]; current-index: root.job.visibility-index; }
+            folder := ComboBox { model: root.folder-names; current-index: root.job.folder-index; horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            Button { text: "Save"; clicked => { root.save(title.text, desc.text, vis.current-index, folder.current-index); } }
+            Button { text: "Close"; clicked => { root.close(); } }
+        }
+    }
+}

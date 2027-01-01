@@ -94,6 +94,16 @@ pub struct EnqueueOptions {
     pub description: String,
     pub delete_local_after: bool,
     pub recursive: bool,
+    pub title_from_filename: bool,
+}
+
+/// Fields left as `None` are unchanged; `folder_id: Some(None)` clears the target folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobEdit {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub visibility: Option<Visibility>,
+    pub folder_id: Option<Option<FolderId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +141,10 @@ pub struct JobRow {
     pub local_deleted: bool,
     pub can_retry: bool,
     pub can_cancel: bool,
+    pub can_edit: bool,
+    pub description: String,
+    pub visibility: Visibility,
+    pub folder_id: Option<FolderId>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -203,6 +217,51 @@ fn job_row(j: &UploadJob) -> JobRow {
             UploadState::Failed | UploadState::BlockedAuth | UploadState::BlockedLimit
         ),
         can_cancel: !j.is_finished() && j.video_id.is_none(),
+        can_edit: job_editable(j),
+        description: j.description.clone(),
+        visibility: j.visibility,
+        folder_id: j.folder_id,
+    }
+}
+
+fn job_editable(j: &UploadJob) -> bool {
+    j.video_id.is_none() && (j.state == UploadState::Queued || j.state.is_blocked())
+}
+
+fn validate_title_description(title: &str, description: &str) -> CoreResult<()> {
+    if title.trim().is_empty() {
+        return Err(CoreError::Invalid("title is required".into()));
+    }
+    if title.chars().count() > 100 {
+        return Err(CoreError::Invalid("title exceeds 100 characters".into()));
+    }
+    if description.chars().count() > 5000 {
+        return Err(CoreError::Invalid(
+            "description exceeds 5000 characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Builds a readable title from a file name: drops the extension, turns `_`, `.` and
+/// runs of `-` into spaces and collapses whitespace.
+pub fn title_from_filename(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let replaced: String = stem
+        .chars()
+        .map(|c| if matches!(c, '_' | '.' | '-') { ' ' } else { c })
+        .collect();
+    let title: String = replaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(100)
+        .collect();
+    if title.is_empty() {
+        title_from_path(path)
+    } else {
+        title
     }
 }
 
@@ -536,17 +595,7 @@ impl AppService {
     }
 
     pub async fn edit_metadata(&self, id: &str, meta: VideoMetadata) -> CoreResult<()> {
-        if meta.title.trim().is_empty() {
-            return Err(CoreError::Invalid("title is required".into()));
-        }
-        if meta.title.chars().count() > 100 {
-            return Err(CoreError::Invalid("title exceeds 100 characters".into()));
-        }
-        if meta.description.chars().count() > 5000 {
-            return Err(CoreError::Invalid(
-                "description exceeds 5000 characters".into(),
-            ));
-        }
+        validate_title_description(&meta.title, &meta.description)?;
         self.acquire(ActionClass::Write)?;
         let id = id.to_string();
         self.driver.set_metadata(&id, &meta).await?;
@@ -1034,7 +1083,11 @@ impl AppService {
                 s.create_job(&NewUploadJob {
                     profile_id: self.profile,
                     path: path.clone(),
-                    title: title_from_path(&file),
+                    title: if opts.title_from_filename {
+                        title_from_filename(&file)
+                    } else {
+                        title_from_path(&file)
+                    },
                     description: opts.description.clone(),
                     visibility: opts.visibility,
                     folder_id: opts.folder_id,
@@ -1049,6 +1102,95 @@ impl AppService {
             self.emit(ServiceEvent::QueueChanged);
         }
         Ok(report)
+    }
+
+    pub fn job(&self, id: JobId) -> CoreResult<JobRow> {
+        self.with_store(|s| self.own_job(s, id))
+            .map(|j| job_row(&j))
+    }
+
+    fn own_job(&self, s: &Store, id: JobId) -> CoreResult<UploadJob> {
+        let j = s.get_job(id)?;
+        if j.profile_id != self.profile {
+            return Err(CoreError::NotFound(format!("job {id}")));
+        }
+        Ok(j)
+    }
+
+    /// Edits upload metadata of a job that has not created its video yet.
+    pub fn edit_job(&self, id: JobId, edit: JobEdit) -> CoreResult<JobRow> {
+        let job = self.with_store(|s| {
+            let mut j = self.own_job(s, id)?;
+            if !job_editable(&j) {
+                return Err(CoreError::Invalid(format!(
+                    "job {id} can no longer be edited ({})",
+                    if j.video_id.is_some() {
+                        "video already exists"
+                    } else {
+                        j.state.as_str()
+                    }
+                )));
+            }
+            if let Some(Some(f)) = edit.folder_id {
+                self.own_folder(s, f)?;
+            }
+            if let Some(t) = edit.title {
+                j.title = t.trim().to_string();
+            }
+            if let Some(d) = edit.description {
+                j.description = d;
+            }
+            if let Some(v) = edit.visibility {
+                j.visibility = v;
+            }
+            if let Some(f) = edit.folder_id {
+                j.folder_id = f;
+            }
+            validate_title_description(&j.title, &j.description)?;
+            s.update_job(&j)
+        })?;
+        self.emit(ServiceEvent::QueueChanged);
+        Ok(job_row(&job))
+    }
+
+    pub fn set_job_title(&self, id: JobId, title: &str) -> CoreResult<JobRow> {
+        self.edit_job(
+            id,
+            JobEdit {
+                title: Some(title.into()),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn set_job_description(&self, id: JobId, description: &str) -> CoreResult<JobRow> {
+        self.edit_job(
+            id,
+            JobEdit {
+                description: Some(description.into()),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn set_job_visibility(&self, id: JobId, visibility: Visibility) -> CoreResult<JobRow> {
+        self.edit_job(
+            id,
+            JobEdit {
+                visibility: Some(visibility),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn set_job_folder(&self, id: JobId, folder: Option<FolderId>) -> CoreResult<JobRow> {
+        self.edit_job(
+            id,
+            JobEdit {
+                folder_id: Some(folder),
+                ..Default::default()
+            },
+        )
     }
 
     pub fn queue_snapshot(&self) -> CoreResult<QueueSnapshot> {
@@ -1463,6 +1605,104 @@ mod tests {
 
         assert_eq!(env.svc.clear_finished().unwrap(), 2);
         assert!(env.svc.queue_snapshot().unwrap().jobs.is_empty());
+    }
+
+    #[test]
+    fn title_from_filename_strips_extension_and_separators() {
+        assert_eq!(
+            title_from_filename(Path::new("/x/My_trip--day.2.mp4")),
+            "My trip day 2"
+        );
+        assert_eq!(title_from_filename(Path::new("___.mkv")), "___");
+    }
+
+    #[test]
+    fn queued_job_metadata_edits_reach_set_metadata_and_lock_after_upload() {
+        let env = env_with(vec![], "jobedit");
+        std::fs::write(env.dir.join("summer_trip.mp4"), vec![0u8; 10]).unwrap();
+        let folder = env.svc.create_folder(None, "Trips").unwrap();
+        let r = env
+            .svc
+            .enqueue(
+                &[env.dir.join("summer_trip.mp4")],
+                &EnqueueOptions {
+                    title_from_filename: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let id = r.added[0];
+        let row = env.svc.job(id).unwrap();
+        assert_eq!(row.title, "summer trip");
+        assert!(row.can_edit);
+
+        let rx = env.svc.subscribe();
+        let row = env
+            .svc
+            .edit_job(
+                id,
+                JobEdit {
+                    title: Some("  Summer 2026 ".into()),
+                    description: Some("beach day".into()),
+                    visibility: Some(Visibility::Unlisted),
+                    folder_id: Some(Some(folder)),
+                },
+            )
+            .unwrap();
+        assert_eq!(row.title, "Summer 2026");
+        assert_eq!(rx.try_recv().unwrap(), ServiceEvent::QueueChanged);
+        assert!(env.svc.set_job_title(id, " ").is_err());
+        assert!(env.svc.set_job_folder(id, Some(9999)).is_err());
+        assert_eq!(env.svc.job(id).unwrap().title, "Summer 2026");
+
+        for _ in 0..50 {
+            block(env.svc.run_queue_tick()).unwrap();
+            env.clock.0.fetch_add(600, Ordering::SeqCst);
+        }
+        let row = env.svc.job(id).unwrap();
+        assert_eq!(row.state, UploadState::Verified);
+        assert!(!row.can_edit);
+        let vid = row.video_id.clone().unwrap();
+        let err = env.svc.set_job_description(id, "late").unwrap_err();
+        assert!(err.to_string().contains("video already exists"), "{err}");
+        let v = block(env.svc.list_videos(&VideoListRequest::default())).unwrap();
+        let v = v.rows.iter().find(|r| r.id == vid).unwrap();
+        assert_eq!(v.title, "Summer 2026");
+        assert_eq!(v.description, "beach day");
+        assert_eq!(v.visibility, Visibility::Unlisted);
+        assert!(
+            env.svc
+                .with_store(|s| s.folder_video_ids(folder))
+                .unwrap()
+                .contains(&vid)
+        );
+    }
+
+    #[test]
+    fn blocked_job_is_editable_but_uploading_is_not() {
+        let env = env_with(vec![], "jobedit2");
+        std::fs::write(env.dir.join("a.mp4"), vec![0u8; 10]).unwrap();
+        let id = env
+            .svc
+            .enqueue(&[env.dir.join("a.mp4")], &EnqueueOptions::default())
+            .unwrap()
+            .added[0];
+        env.svc
+            .with_store(|s| {
+                let mut j = s.get_job(id)?;
+                j.state = UploadState::BlockedAuth;
+                s.update_job(&j)
+            })
+            .unwrap();
+        assert!(env.svc.set_job_visibility(id, Visibility::Public).is_ok());
+        env.svc
+            .with_store(|s| {
+                let mut j = s.get_job(id)?;
+                j.state = UploadState::Uploading;
+                s.update_job(&j)
+            })
+            .unwrap();
+        assert!(env.svc.set_job_visibility(id, Visibility::Private).is_err());
     }
 
     #[test]

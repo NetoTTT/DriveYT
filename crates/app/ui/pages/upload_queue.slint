@@ -1,6 +1,7 @@
 import { Button, CheckBox, ComboBox, ListView, ProgressIndicator } from "std-widgets.slint";
 import { Panel } from "../components/panel.slint";
 import { JobItem } from "../types.slint";
+import { JobEditor } from "../components/job_editor.slint";
 
 export component UploadQueue inherits Panel {
     title: "Upload queue";
@@ -10,8 +11,12 @@ export component UploadQueue inherits Panel {
     in property <string> pause-reason;
     in property <bool> delete-default;
     in property <bool> file-hover;
+    in property <[string]> folder-names;
+    in-out property <int> editing-id: -1;
     out property <int> visibility: vis.current-index;
     out property <bool> delete-local: del.checked;
+    out property <bool> title-from-filename: tff.checked;
+    callback save-job(int, string, string, int, int);
     callback pause-queue();
     callback resume-queue();
     callback pick-files(int, bool);
@@ -23,6 +28,7 @@ export component UploadQueue inherits Panel {
 
     vis := ComboBox { model: ["Private", "Unlisted", "Public"]; }
     del := CheckBox { text: "Delete local file after verified"; checked: root.delete-default; }
+    tff := CheckBox { text: "Title from file name (strip extension and separators)"; }
     HorizontalLayout {
         spacing: 4px;
         Button { text: "Add files"; clicked => { root.pick-files(vis.current-index, del.checked); } }
@@ -50,7 +56,11 @@ export component UploadQueue inherits Panel {
         for j in root.jobs: VerticalLayout {
             padding: 4px;
             spacing: 2px;
-            Text { text: j.title; overflow: elide; }
+            TouchArea {
+                height: t.preferred-height;
+                clicked => { root.editing-id = j.can-edit && root.editing-id != j.id ? j.id : -1; }
+                t := Text { text: (j.can-edit ? "[edit] " : "") + j.title; overflow: elide; color: root.editing-id == j.id ? #36c : #000; }
+            }
             ProgressIndicator { progress: j.progress; height: 6px; }
             HorizontalLayout {
                 spacing: 4px;
@@ -59,6 +69,12 @@ export component UploadQueue inherits Panel {
                 if j.can-cancel: Button { text: "Cancel"; clicked => { root.cancel(j.id); } }
             }
             if j.error != "": Text { text: j.error; color: #b00; wrap: word-wrap; font-size: 11px; }
+            if root.editing-id == j.id && j.can-edit: JobEditor {
+                job: j;
+                folder-names: root.folder-names;
+                save(title, description, vis, folder) => { root.save-job(j.id, title, description, vis, folder); root.editing-id = -1; }
+                close => { root.editing-id = -1; }
+            }
         }
     }
     HorizontalLayout {

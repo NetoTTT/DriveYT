@@ -22,9 +22,9 @@ pub use rate_limit::{
     ActionClass, BucketSpec, Denied, JitterRng, RateLimiter, RateLimits, RateSnapshot, XorShiftRng,
 };
 pub use service::{
-    AppService, BulkItemResult, BulkReport, EnqueueOptions, EnqueueReport, JobRow, MirrorReport,
-    PlaylistLink, QueueSnapshot, ServiceEvent, VideoFilter, VideoListPage, VideoListRequest,
-    VideoRow,
+    AppService, BulkItemResult, BulkReport, EnqueueOptions, EnqueueReport, JobEdit, JobRow,
+    MirrorReport, PlaylistLink, QueueSnapshot, ServiceEvent, VideoFilter, VideoListPage,
+    VideoListRequest, VideoRow,
 };
 pub use settings::{BackendMode, ConnectionStatus, Settings};
 pub use store::Store;

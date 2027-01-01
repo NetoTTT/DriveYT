@@ -8,7 +8,7 @@ use std::time::Duration;
 use driveyt_core::driver::VideoMetadata;
 use driveyt_core::models::{UploadState, Visibility};
 use driveyt_core::{
-    AppService, BulkReport, CoreResult, EnqueueOptions, PlaylistLink, ServiceEvent,
+    AppService, BulkReport, CoreResult, EnqueueOptions, JobEdit, PlaylistLink, ServiceEvent,
     VideoListRequest, VideoSort,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
@@ -263,7 +263,10 @@ impl Ctx {
                 .iter()
                 .map(|n| format!("{}{}", "  ".repeat(n.depth as usize), n.name).into())
                 .collect();
+            let mut job_names: Vec<SharedString> = vec!["(no folder)".into()];
+            job_names.extend(names.iter().cloned());
             w.set_folder_names(model(names));
+            w.set_job_folder_names(model(job_names));
             let items = tree
                 .into_iter()
                 .map(|n| FolderItem {
@@ -479,10 +482,18 @@ impl Ctx {
         );
         w.set_queue_paused(snap.paused);
         w.set_queue_pause_reason(snap.pause_reason.clone().unwrap_or_default().into());
+        let folder_ids = self.state.borrow().folder_ids.clone();
         let items = snap
             .jobs
             .into_iter()
             .map(|j| JobItem {
+                can_edit: j.can_edit,
+                description: j.description.into(),
+                visibility_index: visibility_index(j.visibility),
+                folder_index: j
+                    .folder_id
+                    .and_then(|f| folder_ids.iter().position(|x| *x == f))
+                    .map_or(0, |i| i as i32 + 1),
                 id: j.id as i32,
                 title: j.title.into(),
                 state: j.state.as_str().into(),
@@ -575,6 +586,9 @@ impl Ctx {
             visibility: visibility_at(vis),
             delete_local_after: delete_local,
             recursive,
+            title_from_filename: self
+                .ui()
+                .is_some_and(|w| w.get_upload_title_from_filename()),
             ..Default::default()
         };
         if let Some(rep) = self.report(self.service.enqueue(&paths, &opts)) {
@@ -968,6 +982,20 @@ pub fn wire(window: &MainWindow, service: Arc<AppService>, rt: Handle, info: App
     window.on_cancel_job(|id| {
         with_ctx(|c| {
             let _ = c.report(c.service.cancel_job(id as i64));
+        })
+    });
+    window.on_save_job(|id, title, description, vis, folder| {
+        with_ctx(|c| {
+            let folder_id = usize::try_from(folder - 1)
+                .ok()
+                .and_then(|i| c.state.borrow().folder_ids.get(i).copied());
+            let edit = JobEdit {
+                title: Some(title.into()),
+                description: Some(description.into()),
+                visibility: Some(visibility_at(vis)),
+                folder_id: Some(folder_id),
+            };
+            let _ = c.report(c.service.edit_job(id as i64, edit));
         })
     });
     window.on_clear_finished(|| {

@@ -32,6 +32,7 @@ export component MainWindow inherits Window {
     in property <int> selection-count;
     in property <bool> page-all-checked;
     in property <[string]> folder-names;
+    in property <[string]> job-folder-names;
     in property <[string]> playlist-names;
     in-out property <bool> show-settings;
     in property <SettingsData> settings;
@@ -42,6 +43,7 @@ export component MainWindow inherits Window {
     in property <data-transfer> drag-data;
     out property <int> upload-visibility <=> queue.visibility;
     out property <bool> upload-delete <=> queue.delete-local;
+    out property <bool> upload-title-from-filename <=> queue.title-from-filename;
     callback drag-video <=> list.drag-video;
     callback drop-on-folder <=> sidebar.drop-on-folder;
 
@@ -77,6 +79,7 @@ export component MainWindow inherits Window {
     callback pick-folder <=> queue.pick-folder;
     callback retry-job <=> queue.retry;
     callback cancel-job <=> queue.cancel;
+    callback save-job <=> queue.save-job;
     callback clear-finished <=> queue.clear-finished;
     callback unblock <=> queue.unblock;
     callback pause-queue <=> queue.pause-queue;
@@ -127,7 +130,7 @@ export component MainWindow inherits Window {
                 width: 320px;
                 spacing: 8px;
                 editor := DetailsEditor { details: root.details; has-selection: root.has-selection; }
-                queue := UploadQueue { vertical-stretch: 1; file-hover: root.file-hover; jobs: root.jobs; summary: root.queue-summary; paused: root.queue-paused; pause-reason: root.queue-pause-reason; delete-default: root.settings.delete-local-default; }
+                queue := UploadQueue { vertical-stretch: 1; file-hover: root.file-hover; jobs: root.jobs; summary: root.queue-summary; paused: root.queue-paused; pause-reason: root.queue-pause-reason; delete-default: root.settings.delete-local-default; folder-names: root.job-folder-names; }
             }
         }
         Text { text: root.status-text; color: #555; }
