@@ -1,0 +1,331 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <bool> danger;
+    callback clicked();
+
+    height: Theme.control-h;
+    preferred-width: label.preferred-width + 24px;
+    min-width: self.preferred-width;
+    horizontal-stretch: 0;
+    opacity: root.enabled ? 1 : 0.45;
+    background: root.danger ? Theme.ink : root.primary ? Theme.red : ta.has-hover && root.enabled ? Theme.paper-2 : Theme.card;
+    border-width: Theme.border;
+    border-color: Theme.ink;
+    drop-shadow-color: Theme.ink;
+    drop-shadow-blur: 0;
+    drop-shadow-offset-x: !root.enabled ? 0 : ta.pressed ? 1px : Theme.shadow-sm;
+    drop-shadow-offset-y: self.drop-shadow-offset-x;
+
+    label := Text {
+        text: root.text;
+        font-size: Theme.font;
+        font-weight: 600;
+        color: root.primary || root.danger ? Theme.on-accent : Theme.ink;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component FolderTab inherits Rectangle {
+    in property <string> text;
+    in property <color> tone: Theme.manila;
+    in property <bool> open-bottom;
+    height: 24px;
+    preferred-width: t.preferred-width + 24px;
+    horizontal-stretch: 0;
+    background: root.tone;
+    border-width: Theme.border;
+    border-color: Theme.ink;
+    t := Text {
+        text: root.text;
+        font-family: Theme.font-display;
+        font-size: Theme.font;
+        font-weight: 700;
+        color: Theme.ink;
+    }
+    if root.open-bottom: Rectangle {
+        x: Theme.border;
+        y: root.height - Theme.border;
+        width: root.width - 2 * Theme.border;
+        height: Theme.border;
+        background: root.tone;
+    }
+}
+
+export component Card inherits Rectangle {
+    in property <string> title;
+    in property <color> tab-color: Theme.manila;
+    property <length> tab-h: 24px;
+    min-width: lay.min-width + Theme.shadow;
+    min-height: lay.min-height + root.tab-h + Theme.shadow;
+    preferred-height: lay.preferred-height + root.tab-h + Theme.shadow;
+    body := Rectangle {
+        x: 0;
+        y: root.tab-h - Theme.border;
+        width: root.width - Theme.shadow;
+        height: root.height - root.tab-h + Theme.border - Theme.shadow;
+        background: Theme.card;
+        border-width: Theme.border;
+        border-color: Theme.ink;
+        drop-shadow-color: Theme.ink;
+        drop-shadow-blur: 0;
+        drop-shadow-offset-x: Theme.shadow;
+        drop-shadow-offset-y: Theme.shadow;
+        lay := VerticalLayout {
+            padding: 10px;
+            spacing: Theme.gap;
+            @children
+        }
+    }
+    FolderTab { x: 10px; y: 0; text: root.title; tone: root.tab-color; open-bottom: true; height: root.tab-h; }
+}
+
+export component Chip inherits Rectangle {
+    in property <string> text;
+    in property <color> tone: Theme.paper-2;
+    in property <color> text-color: Theme.ink;
+    height: 18px;
+    preferred-width: t.preferred-width + 12px;
+    horizontal-stretch: 0;
+    background: root.tone;
+    border-width: Theme.border;
+    border-color: Theme.ink;
+    t := Text {
+        text: root.text;
+        font-family: Theme.font-mono;
+        font-size: Theme.font-xs;
+        font-weight: 700;
+        color: root.text-color;
+    }
+}
+
+export component MonoLabel inherits Text {
+    font-family: Theme.font-mono;
+    font-size: Theme.font-sm;
+    color: Theme.ink-2;
+    vertical-alignment: center;
+}
+
+export component ProgressBar inherits Rectangle {
+    in property <float> progress;
+    height: 10px;
+    background: Theme.paper-2;
+    border-width: Theme.border;
+    border-color: Theme.ink;
+    Rectangle {
+        x: Theme.border;
+        y: Theme.border;
+        height: parent.height - 2 * Theme.border;
+        width: (parent.width - 2 * Theme.border) * clamp(root.progress, 0, 1);
+        background: root.progress >= 1 ? Theme.green : Theme.red;
+    }
+}
+
+export component TextField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
+    in property <bool> mono;
+    callback accepted();
+    height: Theme.control-h;
+    min-width: 60px;
+    horizontal-stretch: 1;
+    background: Theme.card;
+    border-width: Theme.border;
+    border-color: input.has-focus ? Theme.blue : Theme.ink;
+    clip: true;
+    if input.text == "": Text {
+        x: 8px;
+        text: root.placeholder-text;
+        color: Theme.ink-2;
+        font-size: Theme.font;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+    input := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        vertical-alignment: center;
+        single-line: true;
+        font-size: Theme.font;
+        font-family: root.mono ? Theme.font-mono : Theme.font-body;
+        color: Theme.ink;
+        selection-background-color: Theme.yellow;
+        accepted => { root.accepted(); }
+    }
+}
+
+export component TextArea inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    background: Theme.card;
+    border-width: Theme.border;
+    border-color: input.has-focus ? Theme.blue : Theme.ink;
+    clip: true;
+    input := TextInput {
+        x: 8px;
+        y: 6px;
+        width: parent.width - 16px;
+        height: parent.height - 12px;
+        single-line: false;
+        wrap: word-wrap;
+        font-size: Theme.font;
+        color: Theme.ink;
+        selection-background-color: Theme.yellow;
+    }
+}
+
+export component Check inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback toggled();
+    opacity: root.enabled ? 1 : 0.45;
+    HorizontalLayout {
+        spacing: Theme.gap;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                background: root.checked ? Theme.ink : Theme.card;
+                border-width: Theme.border;
+                border-color: Theme.ink;
+                if root.checked: Rectangle { width: 6px; height: 6px; background: Theme.yellow; }
+            }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: Theme.ink;
+            font-size: Theme.font;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+export component SegmentedPicker inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index: 0;
+    callback selected(int);
+    height: Theme.control-h + 4px;
+    horizontal-stretch: 0;
+    background: Theme.card;
+    border-width: Theme.border;
+    border-color: Theme.ink;
+    drop-shadow-color: Theme.ink;
+    drop-shadow-blur: 0;
+    drop-shadow-offset-x: Theme.shadow-sm;
+    drop-shadow-offset-y: Theme.shadow-sm;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        for item[i] in root.model: Rectangle {
+            preferred-width: lbl.preferred-width + 16px;
+            background: i == root.current-index ? Theme.ink : seg.has-hover ? Theme.paper-2 : transparent;
+            lbl := Text {
+                text: item;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                color: i == root.current-index ? Theme.card : Theme.ink;
+            }
+            seg := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.current-index = i;
+                    root.selected(i);
+                }
+            }
+        }
+    }
+}
+
+export component Select inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index: 0;
+    in property <bool> enabled: true;
+    callback selected(int);
+    height: Theme.control-h;
+    preferred-width: 130px;
+    min-width: 70px;
+    opacity: root.enabled ? 1 : 0.45;
+    background: ta.has-hover && root.enabled ? Theme.paper-2 : Theme.card;
+    border-width: Theme.border;
+    border-color: Theme.ink;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: Theme.gap-xs;
+        Text {
+            text: root.model.length > 0 ? root.model[root.current-index] : "-";
+            color: Theme.ink;
+            font-size: Theme.font;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Text { text: "v"; font-family: Theme.font-mono; font-weight: 700; color: Theme.ink; vertical-alignment: center; }
+    }
+    ta := TouchArea {
+        enabled: root.enabled && root.model.length > 0;
+        mouse-cursor: pointer;
+        clicked => { popup.show(); }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height;
+        width: max(root.width, 160px);
+        height: min(root.model.length * Theme.row-h, 240px) + 2 * Theme.border;
+        Rectangle {
+            background: Theme.card;
+            border-width: Theme.border;
+            border-color: Theme.ink;
+            ListView {
+                x: Theme.border;
+                y: Theme.border;
+                width: parent.width - 2 * Theme.border;
+                height: parent.height - 2 * Theme.border;
+                for item[i] in root.model: Rectangle {
+                    height: Theme.row-h;
+                    background: i == root.current-index ? Theme.selected : opt.has-hover ? Theme.paper-2 : transparent;
+                    Text { x: 8px; text: item; color: Theme.ink; font-size: Theme.font; vertical-alignment: center; overflow: elide; width: parent.width - 16px; }
+                    opt := TouchArea {
+                        clicked => {
+                            root.current-index = i;
+                            root.selected(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component Notice inherits Rectangle {
+    in property <color> tone: Theme.paper-2;
+    background: root.tone;
+    border-width: Theme.border;
+    border-color: Theme.ink;
+    HorizontalLayout {
+        padding: Theme.gap-sm;
+        spacing: Theme.gap-sm;
+        @children
+    }
+}

@@ -1,15 +1,15 @@
-import { Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
-import { Panel } from "../components/panel.slint";
+import { Theme } from "../theme.slint";
+import { Button, Card, Check, MonoLabel, SegmentedPicker, TextField } from "../components/kit.slint";
 import { SettingsData, ConnectionInfo } from "../types.slint";
 
 component Field inherits HorizontalLayout {
     in property <string> label;
-    spacing: 8px;
-    Text { text: root.label; width: 200px; vertical-alignment: center; }
+    spacing: Theme.gap;
+    Text { text: root.label; width: 220px; color: Theme.ink; font-size: Theme.font; vertical-alignment: center; }
     @children
 }
 
-export component ConnectionStatusView inherits Panel {
+export component ConnectionStatusView inherits Card {
     title: "Connection";
     in property <ConnectionInfo> connection;
     in property <string> active-mode;
@@ -17,23 +17,28 @@ export component ConnectionStatusView inherits Panel {
     callback check-connection();
     callback launch-chrome();
 
-    Text { text: "Running: " + root.active-mode; color: #555; }
+    MonoLabel { text: "MODE  " + root.active-mode; }
     HorizontalLayout {
-        spacing: 8px;
-        Rectangle {
-            width: 12px;
-            height: 12px;
-            border-radius: 6px;
-            background: root.connection.state == 1 ? #2a2 : root.connection.state == 2 ? #e90 : root.connection.state == 3 ? #c22 : #999;
+        spacing: Theme.gap;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 12px;
+                height: 12px;
+                border-width: Theme.border;
+                border-color: Theme.ink;
+                background: root.connection.state == 1 ? Theme.green : root.connection.state == 2 ? Theme.yellow : root.connection.state == 3 ? Theme.red : Theme.paper;
+            }
         }
-        Text { text: root.connection.text; wrap: word-wrap; horizontal-stretch: 1; }
+        Text { text: root.connection.text; color: Theme.ink; wrap: word-wrap; horizontal-stretch: 1; }
     }
     HorizontalLayout {
-        spacing: 6px;
+        spacing: Theme.gap;
+        alignment: start;
         Button { text: "Check connection"; clicked => { root.check-connection(); } }
-        Button { text: "Launch Chrome (DriveYT profile)"; clicked => { root.launch-chrome(); } }
+        Button { text: "Launch Chrome"; clicked => { root.launch-chrome(); } }
     }
-    Text { text: root.launch-preview; color: #666; font-size: 11px; wrap: word-wrap; }
+    MonoLabel { text: root.launch-preview; wrap: word-wrap; }
 }
 
 export component SettingsPage inherits VerticalLayout {
@@ -60,28 +65,28 @@ export component SettingsPage inherits VerticalLayout {
         }
     }
 
-    spacing: 8px;
+    spacing: Theme.gap-lg;
     conn := ConnectionStatusView {
         connection: root.connection;
         active-mode: root.active-mode;
         launch-preview: root.launch-preview;
         launch-chrome => { root.launch-chrome(root.current()); }
     }
-    Panel {
+    Card {
         title: "Settings";
-        Field { label: "Default mode (on start)"; backend := ComboBox { model: ["Mock (offline)", "YouTube Studio via Chrome"]; current-index: root.settings.backend-index; } }
-        Field { label: "Chrome debug URL"; url := LineEdit { text: root.settings.debug-url; } }
-        Field { label: "Chrome executable (blank = auto)"; chrome := LineEdit { text: root.settings.chrome-path; } }
-        Field { label: "DriveYT Chrome profile dir"; prof := LineEdit { text: root.settings.profile-dir; } }
-        Field { label: "Max concurrent uploads"; conc := LineEdit { text: root.settings.max-concurrent; } }
-        Field { label: "Upload chunk size (MiB)"; chunk := LineEdit { text: root.settings.chunk-mib; } }
-        Field { label: "Grace before local delete (hours)"; grace := LineEdit { text: root.settings.grace-hours; } }
-        del := CheckBox { text: "Delete local files after verified upload by default"; checked: root.settings.delete-local-default; }
-        bin := CheckBox { text: "Move deleted local files to the recycle bin"; checked: root.settings.recycle-bin; }
+        Field { label: "Start mode"; backend := SegmentedPicker { model: ["Mock (offline)", "YouTube Studio via Chrome"]; current-index: root.settings.backend-index; } Rectangle { } }
+        Field { label: "Chrome debug URL"; url := TextField { text: root.settings.debug-url; mono: true; } }
+        Field { label: "Chrome executable"; chrome := TextField { text: root.settings.chrome-path; placeholder-text: "auto"; mono: true; } }
+        Field { label: "Chrome profile dir"; prof := TextField { text: root.settings.profile-dir; mono: true; } }
+        Field { label: "Max concurrent uploads"; conc := TextField { text: root.settings.max-concurrent; mono: true; } }
+        Field { label: "Chunk size (MiB)"; chunk := TextField { text: root.settings.chunk-mib; mono: true; } }
+        Field { label: "Grace before local delete (h)"; grace := TextField { text: root.settings.grace-hours; mono: true; } }
+        del := Check { text: "Delete local files after verified upload by default"; checked: root.settings.delete-local-default; }
+        bin := Check { text: "Move deleted local files to the recycle bin"; checked: root.settings.recycle-bin; }
         HorizontalLayout {
-            spacing: 6px;
+            spacing: Theme.gap;
             alignment: start;
-            Button { text: "Save"; clicked => { root.save(root.current()); } }
+            Button { text: "Save"; primary: true; clicked => { root.save(root.current()); } }
             Button { text: "Back"; clicked => { root.close(); } }
         }
     }

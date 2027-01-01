@@ -1,6 +1,7 @@
-import { Button, ComboBox } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Button, Select, SegmentedPicker, Notice } from "kit.slint";
 
-export component BulkBar inherits HorizontalLayout {
+export component BulkBar inherits Notice {
     in property <int> count;
     in property <[string]> folder-names;
     in property <bool> in-folder;
@@ -12,31 +13,20 @@ export component BulkBar inherits HorizontalLayout {
     callback clear();
     property <bool> confirm-delete;
 
-    spacing: 4px;
+    tone: Theme.yellow;
     visible: root.count > 0;
     height: root.count > 0 ? self.preferred-height : 0px;
 
-    Text { text: root.count + " selected"; vertical-alignment: center; }
-    folder := ComboBox { model: root.folder-names; }
-    Button {
-        text: "Add";
-        enabled: root.folder-names.length > 0;
-        clicked => { root.add-to-folder(folder.current-index); }
-    }
-    Button {
-        text: "Move";
-        enabled: root.folder-names.length > 0;
-        clicked => { root.move-to-folder(folder.current-index); }
-    }
-    Button {
-        text: "Remove from folder";
-        enabled: root.in-folder;
-        clicked => { root.remove-from-folder(); }
-    }
-    vis := ComboBox { model: ["Private", "Unlisted", "Public"]; }
-    Button { text: "Set visibility"; clicked => { root.set-visibility(vis.current-index); } }
+    Text { text: root.count + " selected"; font-weight: 700; color: Theme.ink; vertical-alignment: center; }
+    folder := Select { model: root.folder-names; horizontal-stretch: 1; }
+    Button { text: "Add"; enabled: root.folder-names.length > 0; clicked => { root.add-to-folder(folder.current-index); } }
+    Button { text: "Move"; enabled: root.folder-names.length > 0; clicked => { root.move-to-folder(folder.current-index); } }
+    Button { text: "Remove"; enabled: root.in-folder; clicked => { root.remove-from-folder(); } }
+    vis := SegmentedPicker { model: ["Private", "Unlisted", "Public"]; }
+    Button { text: "Apply"; clicked => { root.set-visibility(vis.current-index); } }
     Button {
         text: root.confirm-delete ? "Confirm delete" : "Delete";
+        danger: root.confirm-delete;
         clicked => {
             if (root.confirm-delete) {
                 root.confirm-delete = false;

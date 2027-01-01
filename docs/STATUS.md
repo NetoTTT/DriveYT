@@ -61,3 +61,7 @@ See `docs/studio/unverified.md` for the guessed shapes.
 - queue-job-diagnostics-ui: per-job diagnostics (duration, error, attempts, next attempt, pending reason, events) and `job_events(id)`, shown in the queue page.
 - unfiled-drop-and-folder-dnd-rules: Unfiled row accepts video drops as "remove from folder"; viewmodel tests for folder/video drop decisions.
 - mkv-webm-duration-probe: EBML duration probe and composite probe by signature.
+
+## UI theme
+- The app front is themed from `crates/app/ui/theme.slint` (colors, spacing, borders, shadows, font sizes) and built from shared components in `crates/app/ui/components/kit.slint`, following the site art direction.
+- Fonts use system fallbacks (Bahnschrift, Segoe UI, Consolas). Bricolage Grotesque and IBM Plex Sans/Mono could be embedded later via `import "font.ttf";` in Slint.

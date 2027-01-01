@@ -1,10 +1,12 @@
-import { Button, CheckBox, ComboBox, ListView, ProgressIndicator } from "std-widgets.slint";
-import { Panel } from "../components/panel.slint";
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Button, Card, Check, MonoLabel, Notice, ProgressBar, SegmentedPicker } from "../components/kit.slint";
 import { JobItem } from "../types.slint";
 import { JobEditor } from "../components/job_editor.slint";
 
-export component UploadQueue inherits Panel {
+export component UploadQueue inherits Card {
     title: "Upload queue";
+    tab-color: Theme.yellow;
     in property <[JobItem]> jobs;
     in property <string> summary;
     in property <bool> paused;
@@ -26,49 +28,52 @@ export component UploadQueue inherits Panel {
     callback clear-finished();
     callback unblock();
 
-    vis := ComboBox { model: ["Private", "Unlisted", "Public"]; }
-    del := CheckBox { text: "Delete local file after verified"; checked: root.delete-default; }
-    tff := CheckBox { text: "Title from file name (strip extension and separators)"; }
+    vis := SegmentedPicker { model: ["Private", "Unlisted", "Public"]; }
+    del := Check { text: "Delete local file after verified"; checked: root.delete-default; }
+    tff := Check { text: "Title from file name"; }
     HorizontalLayout {
-        spacing: 4px;
-        Button { text: "Add files"; clicked => { root.pick-files(vis.current-index, del.checked); } }
+        spacing: Theme.gap-xs;
+        Button { text: "Add files"; primary: true; clicked => { root.pick-files(vis.current-index, del.checked); } }
         Button { text: "Add folder"; clicked => { root.pick-folder(vis.current-index, del.checked); } }
+        Rectangle { }
     }
     Rectangle {
-        height: 28px;
-        border-width: 1px;
-        border-color: root.file-hover ? #36c : #bbb;
-        background: root.file-hover ? #dde8ff : transparent;
-        Text { text: root.file-hover ? "Drop to queue into the current folder" : "Or drag video files/folders onto the window"; color: #555; font-size: 11px; }
+        height: 30px;
+        border-width: Theme.border;
+        border-color: root.file-hover ? Theme.green : Theme.ink-2;
+        background: root.file-hover ? Theme.drop-target : Theme.paper-2;
+        MonoLabel { text: root.file-hover ? "DROP TO QUEUE HERE" : "or drop files / folders on the window"; }
     }
-    Text { text: root.summary; color: #555; font-size: 11px; }
-    if root.paused: Rectangle {
-        background: #fdecea;
-        HorizontalLayout {
-            padding: 4px;
-            spacing: 4px;
-            Text { text: "Queue paused: " + root.pause-reason; color: #b00; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-            Button { text: "Resume queue"; clicked => { root.resume-queue(); } }
-        }
+    MonoLabel { text: root.summary; }
+    if root.paused: Notice {
+        tone: Theme.red;
+        Text { text: "Paused: " + root.pause-reason; color: Theme.on-accent; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+        Button { text: "Resume"; clicked => { root.resume-queue(); } }
     }
     ListView {
         vertical-stretch: 1;
         for j in root.jobs: VerticalLayout {
-            padding: 4px;
-            spacing: 2px;
+            padding: Theme.gap-xs;
+            spacing: 3px;
             TouchArea {
                 height: t.preferred-height;
+                mouse-cursor: j.can-edit ? pointer : default;
                 clicked => { root.editing-id = j.can-edit && root.editing-id != j.id ? j.id : -1; }
-                t := Text { text: (j.can-edit ? "[edit] " : "") + j.title; overflow: elide; color: root.editing-id == j.id ? #36c : #000; }
+                t := Text {
+                    text: j.title;
+                    overflow: elide;
+                    font-weight: 600;
+                    color: root.editing-id == j.id ? Theme.blue : Theme.ink;
+                }
             }
-            ProgressIndicator { progress: j.progress; height: 6px; }
+            ProgressBar { progress: j.progress; }
             HorizontalLayout {
-                spacing: 4px;
-                Text { text: j.state; color: #555; horizontal-stretch: 1; vertical-alignment: center; }
+                spacing: Theme.gap-xs;
+                MonoLabel { text: (j.can-edit ? "EDIT  " : "") + j.state; horizontal-stretch: 1; overflow: elide; }
                 if j.can-retry: Button { text: "Retry"; clicked => { root.retry(j.id); } }
                 if j.can-cancel: Button { text: "Cancel"; clicked => { root.cancel(j.id); } }
             }
-            if j.error != "": Text { text: j.error; color: #b00; wrap: word-wrap; font-size: 11px; }
+            if j.error != "": Text { text: j.error; color: Theme.red; wrap: word-wrap; font-size: Theme.font-sm; }
             if root.editing-id == j.id && j.can-edit: JobEditor {
                 job: j;
                 folder-names: root.folder-names;
@@ -78,9 +83,10 @@ export component UploadQueue inherits Panel {
         }
     }
     HorizontalLayout {
-        spacing: 4px;
-        Button { text: "Clear finished"; clicked => { root.clear-finished(); } }
-        Button { text: "Resume blocked"; clicked => { root.unblock(); } }
-        if !root.paused: Button { text: "Pause queue"; clicked => { root.pause-queue(); } }
+        spacing: Theme.gap-xs;
+        Button { text: "Clear done"; clicked => { root.clear-finished(); } }
+        Button { text: "Unblock"; clicked => { root.unblock(); } }
+        if !root.paused: Button { text: "Pause"; clicked => { root.pause-queue(); } }
+        Rectangle { }
     }
 }

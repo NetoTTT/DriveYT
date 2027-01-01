@@ -1,4 +1,5 @@
-import { Button, ComboBox, LineEdit, TextEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Button, Select, SegmentedPicker, TextField, TextArea } from "kit.slint";
 import { JobItem } from "../types.slint";
 
 export component JobEditor inherits Rectangle {
@@ -6,22 +7,24 @@ export component JobEditor inherits Rectangle {
     in property <[string]> folder-names;
     callback save(string, string, int, int);
     callback close();
-    border-width: 1px;
-    border-color: #bbb;
+    background: Theme.paper-2;
+    border-width: Theme.border;
+    border-color: Theme.ink;
 
     VerticalLayout {
-        padding: 4px;
-        spacing: 4px;
-        title := LineEdit { text: root.job.title; placeholder-text: "Title"; }
-        desc := TextEdit { text: root.job.description; height: 64px; }
+        padding: Theme.gap-sm;
+        spacing: Theme.gap-sm;
+        title := TextField { text: root.job.title; placeholder-text: "Title"; }
+        desc := TextArea { text: root.job.description; height: 64px; }
         HorizontalLayout {
-            spacing: 4px;
-            vis := ComboBox { model: ["Private", "Unlisted", "Public"]; current-index: root.job.visibility-index; }
-            folder := ComboBox { model: root.folder-names; current-index: root.job.folder-index; horizontal-stretch: 1; }
+            spacing: Theme.gap-sm;
+            vis := SegmentedPicker { model: ["Private", "Unlisted", "Public"]; current-index: root.job.visibility-index; }
+            folder := Select { model: root.folder-names; current-index: root.job.folder-index; horizontal-stretch: 1; }
         }
         HorizontalLayout {
-            spacing: 4px;
-            Button { text: "Save"; clicked => { root.save(title.text, desc.text, vis.current-index, folder.current-index); } }
+            spacing: Theme.gap-sm;
+            alignment: start;
+            Button { text: "Save"; primary: true; clicked => { root.save(title.text, desc.text, vis.current-index, folder.current-index); } }
             Button { text: "Close"; clicked => { root.close(); } }
         }
     }

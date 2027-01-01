@@ -1,8 +1,8 @@
-import { Button, LineEdit, TextEdit, ComboBox } from "std-widgets.slint";
-import { Panel } from "../components/panel.slint";
+import { Theme } from "../theme.slint";
+import { Button, Card, Chip, MonoLabel, SegmentedPicker, TextField, TextArea } from "../components/kit.slint";
 import { VideoDetails } from "../types.slint";
 
-export component DetailsEditor inherits Panel {
+export component DetailsEditor inherits Card {
     title: "Details";
     in property <VideoDetails> details;
     in property <bool> has-selection;
@@ -12,41 +12,52 @@ export component DetailsEditor inherits Panel {
     callback change-thumbnail(string);
     property <bool> confirming: false;
 
-    if !root.has-selection: Text { text: "Select a video"; color: #888; }
+    if !root.has-selection: MonoLabel { text: "Select a video"; }
     if root.has-selection: VerticalLayout {
-        spacing: 6px;
+        spacing: Theme.gap;
         HorizontalLayout {
-            spacing: 6px;
+            spacing: Theme.gap;
             Rectangle {
-                width: 160px;
-                height: 90px;
-                background: #ddd;
-                if root.details.has-thumb: Image { source: root.details.thumb; width: parent.width; height: parent.height; image-fit: contain; }
-                if !root.details.has-thumb: Text { text: "No thumbnail"; color: #888; }
+                width: 144px;
+                height: 81px;
+                background: Theme.paper;
+                border-width: Theme.border;
+                border-color: Theme.ink;
+                if root.details.has-thumb: Image {
+                    x: Theme.border;
+                    y: Theme.border;
+                    source: root.details.thumb;
+                    width: parent.width - 2 * Theme.border;
+                    height: parent.height - 2 * Theme.border;
+                    image-fit: contain;
+                }
+                if !root.details.has-thumb: MonoLabel { text: "No thumbnail"; }
             }
             VerticalLayout {
                 alignment: start;
-                spacing: 4px;
-                Text { text: root.details.id + "  " + root.details.status; color: #555; font-size: 11px; wrap: word-wrap; }
-                Button { text: "Change thumbnail"; clicked => { root.change-thumbnail(root.details.id); } }
+                spacing: Theme.gap-sm;
+                MonoLabel { text: root.details.id; overflow: elide; }
+                if root.details.status != "": Chip { text: root.details.status; }
+                Button { text: "Thumbnail"; clicked => { root.change-thumbnail(root.details.id); } }
             }
         }
-        title-edit := LineEdit { text: root.details.title; }
-        desc-edit := TextEdit { text: root.details.description; height: 120px; }
-        vis := ComboBox { model: ["Private", "Unlisted", "Public"]; current-index: root.details.visibility-index; }
+        title-edit := TextField { text: root.details.title; placeholder-text: "Title"; }
+        desc-edit := TextArea { text: root.details.description; height: 110px; }
+        vis := SegmentedPicker { model: ["Private", "Unlisted", "Public"]; current-index: root.details.visibility-index; }
         HorizontalLayout {
-            spacing: 4px;
-            Button {
-                text: "Save";
-                clicked => { root.save(root.details.id, title-edit.text, desc-edit.text, vis.current-index); }
-            }
+            spacing: Theme.gap-sm;
+            alignment: start;
+            Button { text: "Save"; primary: true; clicked => { root.save(root.details.id, title-edit.text, desc-edit.text, vis.current-index); } }
             Button { text: "Remove from folder"; clicked => { root.remove-from-folder(root.details.id); } }
         }
-        if !root.confirming: Button { text: "Delete from channel"; clicked => { root.confirming = true; } }
+        if !root.confirming: HorizontalLayout {
+            alignment: start;
+            Button { text: "Delete from channel"; clicked => { root.confirming = true; } }
+        }
         if root.confirming: HorizontalLayout {
-            spacing: 4px;
-            Text { text: "Delete permanently?"; color: #b00; vertical-alignment: center; }
-            Button { text: "Yes, delete"; clicked => { root.confirming = false; root.delete-video(root.details.id); } }
+            spacing: Theme.gap-sm;
+            Text { text: "Delete permanently?"; color: Theme.red; font-weight: 700; vertical-alignment: center; }
+            Button { text: "Delete"; danger: true; clicked => { root.confirming = false; root.delete-video(root.details.id); } }
             Button { text: "Cancel"; clicked => { root.confirming = false; } }
         }
     }

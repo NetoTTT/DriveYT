@@ -3,7 +3,8 @@ import { VideoList } from "pages/video_list.slint";
 import { UploadQueue } from "pages/upload_queue.slint";
 import { DetailsEditor } from "pages/details.slint";
 import { SettingsPage } from "pages/settings.slint";
-import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Button, MonoLabel } from "components/kit.slint";
 import { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo } from "types.slint";
 
 export { CrumbItem, FolderItem, VideoItem, JobItem, VideoDetails, SettingsData, ConnectionInfo }
@@ -12,6 +13,9 @@ export component MainWindow inherits Window {
     title: "DriveYT";
     preferred-width: 1280px;
     preferred-height: 760px;
+    background: Theme.paper;
+    default-font-family: Theme.font-body;
+    default-font-size: Theme.font;
 
     in property <[FolderItem]> folders;
     in property <[CrumbItem]> breadcrumb;
@@ -92,24 +96,58 @@ export component MainWindow inherits Window {
     callback change-thumbnail <=> editor.change-thumbnail;
 
     VerticalLayout {
-        padding: 8px;
-        spacing: 6px;
-        HorizontalLayout {
-            spacing: 8px;
-            Text { text: root.connection.text; color: root.connection.state == 1 ? #2a2 : root.connection.state == 0 ? #777 : #c22; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-            Button {
-                text: root.show-settings ? "Back to videos" : "Settings";
-                clicked => {
-                    root.show-settings = !root.show-settings;
-                    if root.show-settings { root.settings-opened(); }
+        padding: 0;
+        spacing: 0;
+        Rectangle {
+            height: Theme.header-h;
+            background: Theme.paper-2;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: Theme.gap-lg;
+                VerticalLayout {
+                    alignment: center;
+                    Image { source: @image-url("assets/logo.svg"); width: 30px; height: 30px; }
+                }
+                Text {
+                    text: "DriveYT";
+                    font-family: Theme.font-display;
+                    font-size: Theme.font-xl;
+                    font-weight: 800;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 10px;
+                        height: 10px;
+                        border-width: Theme.border;
+                        border-color: Theme.ink;
+                        background: root.connection.state == 1 ? Theme.green : root.connection.state == 2 ? Theme.yellow : root.connection.state == 3 ? Theme.red : Theme.paper;
+                    }
+                }
+                MonoLabel { text: root.connection.text; color: Theme.ink; overflow: elide; max-width: 460px; }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: root.show-settings ? "Back to videos" : "Settings";
+                        clicked => {
+                            root.show-settings = !root.show-settings;
+                            if root.show-settings { root.settings-opened(); }
+                        }
+                    }
                 }
             }
+            Rectangle { y: parent.height - Theme.border; height: Theme.border; background: Theme.ink; }
         }
         HorizontalLayout {
             vertical-stretch: 1;
-            spacing: 8px;
+            padding: Theme.gap-lg;
+            spacing: Theme.gap-lg;
             sidebar := Sidebar {
-                width: 220px;
+                width: 240px;
                 folders: root.folders;
                 breadcrumb: root.breadcrumb;
                 unfiled-count: root.unfiled-count;
@@ -133,33 +171,37 @@ export component MainWindow inherits Window {
                 drag-data: root.drag-data;
             }
             VerticalLayout {
-                width: 320px;
-                spacing: 8px;
+                width: 330px;
+                spacing: Theme.gap-lg;
                 editor := DetailsEditor { details: root.details; has-selection: root.has-selection; }
                 queue := UploadQueue { vertical-stretch: 1; file-hover: root.file-hover; jobs: root.jobs; summary: root.queue-summary; paused: root.queue-paused; pause-reason: root.queue-pause-reason; delete-default: root.settings.delete-local-default; folder-names: root.job-folder-names; }
             }
         }
-        Text { text: root.status-text; color: #555; }
+        Rectangle {
+            height: 24px;
+            background: Theme.ink;
+            MonoLabel { x: 14px; text: root.status-text; color: Theme.paper-2; height: parent.height; }
+        }
     }
     if root.show-settings: Rectangle {
-        x: 0; y: 40px;
+        x: 0; y: Theme.header-h;
         width: root.width;
-        height: root.height - 40px;
-        background: #ffffff;
+        height: root.height - Theme.header-h;
+        background: Theme.paper;
         TouchArea {}
         VerticalLayout {
-            padding: 8px;
+            padding: Theme.gap-lg;
             SettingsPage {
-            vertical-stretch: 1;
-            settings: root.settings;
-            connection: root.connection;
-            active-mode: root.active-mode;
-            launch-preview: root.launch-preview;
-            save(s) => { root.save-settings(s); }
-            check-connection => { root.check-connection(); }
-            launch-chrome(s) => { root.launch-chrome(s); }
-            close => { root.show-settings = false; }
-        }
+                vertical-stretch: 1;
+                settings: root.settings;
+                connection: root.connection;
+                active-mode: root.active-mode;
+                launch-preview: root.launch-preview;
+                save(s) => { root.save-settings(s); }
+                check-connection => { root.check-connection(); }
+                launch-chrome(s) => { root.launch-chrome(s); }
+                close => { root.show-settings = false; }
+            }
         }
     }
 }

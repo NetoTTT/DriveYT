@@ -1,8 +1,46 @@
-import { Button, CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
-import { Panel } from "../components/panel.slint";
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Button, Card, Check, Chip, MonoLabel, Select, TextField } from "../components/kit.slint";
 import { CrumbItem, FolderItem } from "../types.slint";
 
-export component Sidebar inherits Panel {
+component FolderRow inherits Rectangle {
+    in property <string> text;
+    in property <int> depth;
+    in property <bool> selected;
+    in property <bool> drop-hover;
+    in property <bool> linked;
+    in property <color> glyph: Theme.manila;
+    height: Theme.row-h;
+    background: root.drop-hover ? Theme.drop-target : root.selected ? Theme.selected : transparent;
+    border-width: root.selected || root.drop-hover ? Theme.border : 0;
+    border-color: Theme.ink;
+    HorizontalLayout {
+        padding-left: 6px + root.depth * 14px;
+        padding-right: 6px;
+        spacing: Theme.gap-sm;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 12px;
+                Rectangle { x: 0; y: 0; width: 7px; height: 4px; background: Theme.ink; }
+                Rectangle { x: 0; y: 2px; width: 16px; height: 10px; background: root.glyph; border-width: 1.5px; border-color: Theme.ink; }
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.ink;
+            font-size: Theme.font;
+            font-weight: root.selected ? 700 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if root.linked: VerticalLayout { alignment: center; Chip { text: "PL"; tone: Theme.blue; text-color: Theme.on-accent; } }
+    }
+}
+
+export component Sidebar inherits Card {
     title: "Folders";
     in property <[FolderItem]> folders;
     in property <int> selected-folder: -1;
@@ -26,20 +64,18 @@ export component Sidebar inherits Panel {
 
     HorizontalLayout {
         spacing: 2px;
-        height: 20px;
-        Text {
-            text: "Root";
-            color: #3060c0;
-            vertical-alignment: center;
+        height: 18px;
+        MonoLabel {
+            text: "ROOT";
+            color: Theme.blue;
             TouchArea { clicked => { root.select-folder(-1); } }
         }
         for c in root.breadcrumb: HorizontalLayout {
             spacing: 2px;
-            Text { text: ">"; vertical-alignment: center; }
-            Text {
+            MonoLabel { text: "/"; }
+            MonoLabel {
                 text: c.name;
-                color: #3060c0;
-                vertical-alignment: center;
+                color: Theme.blue;
                 TouchArea { clicked => { root.select-folder(c.id); } }
             }
         }
@@ -47,8 +83,8 @@ export component Sidebar inherits Panel {
     }
 
     Rectangle {
-        height: 26px;
-        background: all-drop.has-drag ? #cfe3c8 : root.selected-folder == -1 ? #dde8ff : transparent;
+        height: Theme.row-h;
+        all-row := FolderRow { width: parent.width; text: "All videos"; glyph: Theme.red; selected: root.selected-folder == -1; drop-hover: all-drop.has-drag; }
         all-drop := DropArea {
             enabled: root.drag-enabled;
             can-drop(e) => { return e.proposed-action; }
@@ -57,20 +93,19 @@ export component Sidebar inherits Panel {
                 return e.proposed-action;
             }
         }
-        Text { x: 6px; text: "All videos"; vertical-alignment: center; }
         TouchArea { clicked => { root.select-folder(-1); } }
     }
     Rectangle {
-        height: 26px;
-        background: root.selected-folder == -2 ? #dde8ff : transparent;
-        Text { x: 6px; text: "Unfiled (" + root.unfiled-count + ")"; vertical-alignment: center; }
+        height: Theme.row-h;
+        FolderRow { width: parent.width; text: "Unfiled  " + root.unfiled-count; glyph: Theme.paper-2; selected: root.selected-folder == -2; }
         TouchArea { clicked => { root.select-folder(-2); } }
     }
+    Rectangle { height: 2px; background: Theme.rule; }
     ListView {
         vertical-stretch: 1;
         for f in root.folders: Rectangle {
-            height: 26px;
-            background: drop.has-drag ? #cfe3c8 : root.selected-folder == f.id ? #dde8ff : transparent;
+            height: Theme.row-h;
+            FolderRow { width: parent.width; text: f.label; depth: f.depth; linked: f.linked; selected: root.selected-folder == f.id; drop-hover: drop.has-drag; }
             drop := DropArea {
                 enabled: root.drag-enabled;
                 can-drop(e) => { return e.proposed-action; }
@@ -85,55 +120,33 @@ export component Sidebar inherits Panel {
                 enabled: root.drag-enabled;
                 changed dragging => { if self.dragging { root.drag-folder(f.id); } }
                 TouchArea { clicked => { root.select-folder(f.id); } }
-                Text { x: 6px + f.depth * 14px; text: f.linked ? f.label + "  [PL]" : f.label; vertical-alignment: center; }
             }
         }
     }
-    name-edit := LineEdit { placeholder-text: "Folder name"; }
+    Rectangle { height: 2px; background: Theme.rule; }
+    name-edit := TextField { placeholder-text: "Folder name"; }
     HorizontalLayout {
-        spacing: 4px;
-        Button {
-            text: "New";
-            clicked => { root.create-folder(name-edit.text); name-edit.text = ""; }
-        }
-        Button {
-            text: "Rename";
-            enabled: root.selected-folder >= 0;
-            clicked => { root.rename-folder(root.selected-folder, name-edit.text); name-edit.text = ""; }
-        }
-        Button {
-            text: "Delete";
-            enabled: root.selected-folder >= 0;
-            clicked => { root.delete-folder(root.selected-folder, also-playlist.checked); also-playlist.checked = false; }
-        }
+        spacing: Theme.gap-xs;
+        Button { text: "New"; primary: true; clicked => { root.create-folder(name-edit.text); name-edit.text = ""; } }
+        Button { text: "Rename"; enabled: root.selected-folder >= 0; clicked => { root.rename-folder(root.selected-folder, name-edit.text); name-edit.text = ""; } }
+        Button { text: "Delete"; enabled: root.selected-folder >= 0; clicked => { root.delete-folder(root.selected-folder, also-playlist.checked); also-playlist.checked = false; } }
     }
-    also-playlist := CheckBox {
-        text: "Also delete linked playlist";
-        checked: false;
-        enabled: root.selected-folder >= 0;
-    }
-    Button {
-        text: "Add selected video here";
-        enabled: root.selected-folder >= 0;
-        clicked => { root.add-selected-to-folder(root.selected-folder); }
-    }
+    also-playlist := Check { text: "Also delete playlist"; checked: false; enabled: root.selected-folder >= 0; }
     HorizontalLayout {
-        spacing: 4px;
-        Button {
-            text: root.selected-linked ? "Unlink playlist" : "Link playlist";
-            enabled: root.selected-folder >= 0;
-            clicked => { root.toggle-playlist(root.selected-folder); }
-        }
+        Button { text: "Add selected here"; horizontal-stretch: 1; enabled: root.selected-folder >= 0; clicked => { root.add-selected-to-folder(root.selected-folder); } }
+    }
+    MonoLabel { text: "PLAYLIST"; }
+    HorizontalLayout {
+        spacing: Theme.gap-xs;
+        Button { text: root.selected-linked ? "Unlink" : "Link"; enabled: root.selected-folder >= 0; clicked => { root.toggle-playlist(root.selected-folder); } }
         Button { text: "Resync"; clicked => { root.resync-playlists(); } }
-    }
-    playlist-picker := ComboBox {
-        model: root.playlist-names;
+        Button { text: "Load"; clicked => { root.load-playlists(); } }
     }
     HorizontalLayout {
-        spacing: 4px;
-        Button { text: "Load playlists"; clicked => { root.load-playlists(); } }
+        spacing: Theme.gap-xs;
+        playlist-picker := Select { model: root.playlist-names; horizontal-stretch: 1; }
         Button {
-            text: "Link existing";
+            text: "Link";
             enabled: root.selected-folder >= 0 && root.playlist-names.length > 0;
             clicked => { root.link-existing-playlist(root.selected-folder, playlist-picker.current-index); }
         }
