@@ -78,6 +78,7 @@ fn video_mask() -> Value {
         "draftStatus": true,
         "thumbnailDetails": { "all": true },
         "metrics": { "all": true },
+        "publicMetrics": { "all": true },
         "processingProgress": { "all": true },
         "videoResolutions": { "all": true },
         "videoPrechecks": { "all": true },
@@ -432,6 +433,8 @@ pub struct RawVideo {
     #[serde(deserialize_with = "lenient_obj")]
     pub metrics: RawMetrics,
     #[serde(deserialize_with = "lenient_obj")]
+    pub public_metrics: RawMetrics,
+    #[serde(deserialize_with = "lenient_obj")]
     pub video_resolutions: RawResolutions,
     pub video_prechecks: Value,
     pub processing_progress: Option<Value>,
@@ -460,7 +463,7 @@ impl RawVideo {
                 .filter(|s| *s > 0)
                 .or(self.time_created_seconds.filter(|s| *s > 0))
                 .map(|s| s as i64),
-            view_count: self.metrics.view_count,
+            view_count: self.public_metrics.view_count.or(self.metrics.view_count),
             content_id: identity::parse_marker(&self.tags, &self.description),
             id: self.video_id,
             title: self.title,
@@ -1218,5 +1221,60 @@ dyt:{id}")}]})
             Err(CoreError::AuthRequired)
         ));
         assert!(check_response(200, r#"{"responseContext":{}}"#).is_ok());
+    }
+}
+
+/// Field name from an "Invalid value at 'mask.<field>'" error, so the request can be retried without it.
+pub fn rejected_mask_field(err: &str) -> Option<String> {
+    let start = err.find("'mask.")? + "'mask.".len();
+    let rest = &err[start..];
+    let end = rest.find(['\x27', '.'])?;
+    Some(rest[..end].to_string()).filter(|f| !f.is_empty())
+}
+
+/// Top-level keys of the first video and of its metric objects, for diagnosing response shapes.
+pub fn video_shape(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let first = v.get("videos")?.as_array()?.first()?.as_object()?;
+    let mut keys: Vec<String> = first.keys().cloned().collect();
+    for k in ["metrics", "publicMetrics"] {
+        if let Some(o) = first.get(k).and_then(|m| m.as_object()) {
+            keys.push(format!(
+                "{k}{{{}}}",
+                o.keys().cloned().collect::<Vec<_>>().join(",")
+            ));
+        }
+    }
+    Some(keys.join(","))
+}
+
+#[cfg(test)]
+mod mask_retry_tests {
+    use super::*;
+
+    #[test]
+    fn finds_rejected_mask_field() {
+        let e = "invalid: Invalid value at 'mask.publicMetrics' (type...), true";
+        assert_eq!(rejected_mask_field(e).as_deref(), Some("publicMetrics"));
+        assert_eq!(rejected_mask_field("other error"), None);
+    }
+
+    #[test]
+    fn public_metrics_view_count_is_used() {
+        let b =
+            json!({"videos": [{"videoId": "a", "publicMetrics": {"viewCount": "77"}}]}).to_string();
+        assert_eq!(
+            parse_raw_videos(&b)
+                .unwrap()
+                .remove(0)
+                .into_video()
+                .view_count,
+            Some(77)
+        );
+        assert!(
+            video_shape(&b)
+                .unwrap()
+                .contains("publicMetrics{viewCount}")
+        );
     }
 }

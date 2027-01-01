@@ -202,12 +202,35 @@ impl<P: PageEval> BridgeDriver<P> {
 
     pub async fn list_videos_query(&self, q: &ListQuery) -> CoreResult<VideoPage> {
         let channel = self.channel_id().await?;
-        let body = self
-            .call(
-                payloads::LIST_CREATOR_VIDEOS,
-                &payloads::list_creator_videos(&channel, q),
-            )
-            .await?;
+        let mut req = payloads::list_creator_videos(&channel, q);
+        let mut body = None;
+        for _ in 0..3 {
+            match self.call(payloads::LIST_CREATOR_VIDEOS, &req).await {
+                Ok(b) => {
+                    body = Some(b);
+                    break;
+                }
+                Err(CoreError::Invalid(e)) => {
+                    let Some(field) = payloads::rejected_mask_field(&e) else {
+                        return Err(CoreError::Invalid(e));
+                    };
+                    driveyt_core::log::write(
+                        "backend",
+                        &format!("mask field {field} rejected, retrying without it"),
+                    );
+                    if let Some(m) = req.get_mut("mask").and_then(|m| m.as_object_mut()) {
+                        m.remove(&field);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let body = body.ok_or_else(|| CoreError::Invalid("list mask rejected".into()))?;
+        if q.page_token.is_none()
+            && let Some(shape) = payloads::video_shape(&body)
+        {
+            driveyt_core::log::write("shape", &format!("list video keys: {shape}"));
+        }
         payloads::parse_video_page(&body)
     }
 
